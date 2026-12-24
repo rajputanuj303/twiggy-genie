@@ -40,7 +40,7 @@ echo "$TOKEN"
 pnpm --filter @twiggy/mcp verify
 ```
 
-It checks that unauthenticated requests return `401`, mints a token via `POST /api/eval/token`, lists all 8 tools, and calls `search_restaurants`.
+It checks that unauthenticated requests return `401`, mints a token via `POST /api/eval/token`, lists all 9 tools, and calls `search_restaurants`.
 
 ## 4. Connect MCP Clients
 

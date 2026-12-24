@@ -128,6 +128,23 @@ function createTestFixture() {
       available: true,
     },
     {
+      id: "D0006",
+      restaurantId: "R001",
+      name: "Plain Idli",
+      description: null,
+      sanitizedDescription: null,
+      cuisine: "South Indian",
+      isVeg: true,
+      isJain: true,
+      isEgg: false,
+      spiceLevel: 1,
+      allergens: [],
+      priceInr: 180,
+      prepTimeMins: 8,
+      rating: 4.1,
+      available: true,
+    },
+    {
       id: "D0004",
       restaurantId: "R002",
       name: "Jain Paneer Platter",
@@ -348,6 +365,38 @@ describe("Twiggy Commerce API integration", () => {
     expect(replaced.body.restaurant.id).toBe("R002");
   });
 
+  it("replaces only the requested cart item atomically and returns the full cart snapshot", async () => {
+    const { app } = createTestFixture();
+    const { body } = await request(app).post("/api/eval/token").send({
+      diet: "veg",
+      allergens: [],
+      city: "Bengaluru",
+    });
+    const auth = `Bearer ${body.token}`;
+
+    await request(app)
+      .post("/api/cart/items")
+      .set("Authorization", auth)
+      .send({ dishId: "D0001", quantity: 2 });
+    await request(app)
+      .post("/api/cart/items")
+      .set("Authorization", auth)
+      .send({ dishId: "D0006", quantity: 1 });
+
+    const replaced = await request(app)
+      .post("/api/cart/items/D0001/replace")
+      .set("Authorization", auth)
+      .send({ replacementDishId: "D0006", quantity: 2 });
+    expect(replaced.status).toBe(200);
+    expect(replaced.body.items).toHaveLength(1);
+    expect(replaced.body.items[0]).toMatchObject({
+      dishId: "D0006",
+      quantity: 3,
+      lineTotalInr: 540,
+    });
+    expect(replaced.body.subtotalInr).toBe(540);
+  });
+
   it("enforces confirmation_id single-use, cart hash binding, expiry, high-value ack, and auth isolation", async () => {
     const { app, store } = createTestFixture();
 
@@ -392,6 +441,12 @@ describe("Twiggy Commerce API integration", () => {
       .send({ confirmationId });
     expect(missingAck.status).toBe(400);
     expect(missingAck.body.code).toBe("HIGH_VALUE_ACK_REQUIRED");
+
+    const missingConfirmationId = await request(app)
+      .post("/api/orders")
+      .set("Authorization", authA)
+      .send({ highValueConfirmed: true });
+    expect(missingConfirmationId.status).toBe(400);
 
     // 4. Valid placement succeeds, clears cart, marks confirmation used
     const placed = await request(app)

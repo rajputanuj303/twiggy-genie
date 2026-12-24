@@ -1,5 +1,6 @@
 import type { McpToolBridge, ToolTraceEntry } from "./mcpBridge.js";
 import type { WebPreviewState, WebUserProfile } from "./preferences.js";
+import { normalizeAllergen } from "@twiggy/shared";
 
 /**
  * Core system prompt governing Twiggy Genie behavior.
@@ -13,11 +14,21 @@ Follow these strict rules:
 3. Respect the user's diet, allergen restrictions, and closed-restaurant blocks — refuse unsafe items and suggest safe alternatives.
 4. Always show the cart preview and total (from preview_order) before placing any order.
 5. Require an explicit user "yes" (and a SECOND explicit confirmation if subtotal_inr > 2000) before calling place_order.
-6. Support multi-turn edits like "make it two" or "swap paneer for something less spicy" by mutating cart state accurately via MCP tools.`;
+6. Route tracking only to track_order, cancellation only to cancel_order, and checkout only to preview_order.
+7. Never add an item unless the user clearly requested a specific dish or an unambiguous item selection. Never add a fallback or "safe match" after a failed request.
+8. Treat cart and tool errors as authoritative; explain guardrail refusals explicitly and never silently substitute items.
+9. Support multi-turn edits like "make it two" or "swap paneer for something less spicy" by mutating only the requested cart item and refreshing the authoritative cart snapshot.`;
 
 export interface ChatTurnMessage {
   role: "user" | "assistant";
   content: string;
+}
+
+function parseMaxEta(text: string): number | undefined {
+  const match = text.match(
+    /(?:within|under|below|at most|max|<=)\s*(\d{1,3})\s*(?:minutes?|mins?)\b/i
+  );
+  return match ? Number(match[1]) : undefined;
 }
 
 export interface GenieTurnInput {
@@ -51,15 +62,27 @@ function parseQuantityRequest(text: string): number | null {
   const lower = text.toLowerCase();
   if (/\bmake it two\b|\bdouble it\b|\b2x\b|\bfor two\b/.test(lower)) return 2;
   if (/\bmake it three\b|\btriple it\b|\b3x\b/.test(lower)) return 3;
+  const plateMatch = lower.match(/\b(\d+)\s*(?:plates?|portions?|servings?)\b/);
+  if (plateMatch) {
+    const n = Number(plateMatch[1]);
+    if (Number.isInteger(n) && n >= 1 && n <= 50) return n;
+  }
   const numMatch = lower.match(/\bmake it\s+(\d+)\b|\bquantity\s+(\d+)\b|\bset qty\s+(\d+)\b/);
   if (numMatch) {
     const n = Number(numMatch[1] ?? numMatch[2] ?? numMatch[3]);
-    if (Number.isInteger(n) && n >= 1 && n <= 20) return n;
+    if (Number.isInteger(n) && n >= 1 && n <= 50) return n;
   }
   return null;
 }
 
+function hasExplicitQuantity(text: string): boolean {
+  return /\b\d+\s*(?:plates?|portions?|servings?)\b|\b(?:make it|quantity|set qty)\s+\d+\b/i.test(
+    text
+  );
+}
+
 function parseMaxPrice(text: string): number | undefined {
+  if (parseMaxEta(text) !== undefined) return undefined;
   const match = text.match(/(?:under|below|max|budget|<=)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/i);
   if (!match) return undefined;
   return Number(match[1]);
@@ -78,6 +101,74 @@ function parseCuisineHint(text: string): string | undefined {
   ];
   const lower = text.toLowerCase();
   return cuisines.find((c) => lower.includes(c.toLowerCase()));
+}
+
+const ORDER_ID_PATTERN =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+function isTrackingIntent(text: string): boolean {
+  return /\btrack\b|\bstatus\b|\bwhere(?:'s| is)\s+(?:my\s+)?order\b|\bwhere\s+is\s+it\b/i.test(
+    text
+  );
+}
+
+function isCancellationIntent(text: string): boolean {
+  return /\bcancel\b|\bcancellation\b/i.test(text);
+}
+
+function isCheckoutIntent(text: string): boolean {
+  return /\bpreview\b|\bcheckout\b|\bplace order\b|\bbuy now\b|\border it\b|\blooks good\b|\bready to order\b/i.test(
+    text
+  );
+}
+
+function isExplicitAddIntent(text: string): boolean {
+  return (
+    /\badd\b/i.test(text) ||
+    /\b(?:order|get me|i want|i'd like|i would like|can i have|give me|bring me)\s+(?!(?:it|this|that|now|the order)\b)[\w]/i.test(
+      text
+    )
+  );
+}
+
+function isUnderspecifiedFoodRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    /\b(i'm|i am)\s+hungry\b/.test(lower) ||
+    /\border\s+(?:some\s+)?food\b/.test(lower) ||
+    /^(?:something nice|surprise me|food|hungry|idk|anything|what should i eat)[!.?]*$/i.test(
+      text.trim()
+    )
+  );
+}
+
+function extractDishQuery(text: string): string {
+  return text
+    .replace(/\b(?:please|add|order|get me|i want|i'd like|i would like|can i have|give me|bring me|and|anyway|immediately|now|place|right away)\b/gi, " ")
+    .replace(/\b(?:as\s+(?:a\s+)?(?:veg|vegetarian|jain)|for\s+(?:a\s+)?(?:veg|vegetarian|jain)|most expensive|highest priced|priciest|expensive|dish|something|with|craving)\b/gi, " ")
+    .replace(/(?:within|under|below|at most|max|<=)\s*\d{1,3}\s*(?:minutes?|mins?)\b/gi, " ")
+    .replace(/\b\d+\s*(?:plates?|portions?|servings?|x)?\b/gi, " ")
+    .replace(/\b(?:under|below|max|budget|within|in|less than|up to)\s*(?:₹|rs\.?|inr)?\s*\d{2,5}\b/gi, " ")
+    .replace(/\b(?:the|a|an|some|my|your|for|me|of|please)\b/gi, " ")
+    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeCartData(data: Record<string, unknown>): Record<string, unknown> {
+  const restaurant = data.restaurant as Record<string, unknown> | null | undefined;
+  return {
+    ...data,
+    restaurant: restaurant
+      ? {
+          ...restaurant,
+          isOpen: restaurant.isOpen ?? restaurant.is_open,
+          etaMins: restaurant.etaMins ?? restaurant.eta_mins,
+        }
+      : null,
+    subtotalInr: data.subtotal_inr ?? data.subtotalInr ?? 0,
+    itemCount: data.item_count ?? data.itemCount ?? 0,
+  };
 }
 
 async function apiPatchCartQty(
@@ -99,17 +190,6 @@ async function apiPatchCartQty(
   );
   if (!res.ok) return null;
   return (await res.json()) as Record<string, unknown>;
-}
-
-async function apiDeleteCartItem(
-  apiBaseUrl: string,
-  bearerToken: string,
-  dishId: string
-): Promise<void> {
-  await fetch(`${apiBaseUrl}/api/cart/items/${encodeURIComponent(dishId)}`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${bearerToken}` },
-  });
 }
 
 /**
@@ -143,6 +223,226 @@ export async function runGenieTurn(
     const res = await bridge.callTool(name, args);
     onTrace(res.trace);
     return res;
+  }
+
+  async function refreshCart(): Promise<Record<string, unknown> | null> {
+    const cartRes = await call("view_cart", {});
+    if (cartRes.isError) return null;
+    const snapshot = normalizeCartData(cartRes.data);
+    onCart(snapshot);
+    return snapshot;
+  }
+
+  async function resolveOrderId(): Promise<{ id?: string; error?: string }> {
+    const directId = text.match(ORDER_ID_PATTERN)?.[0];
+    if (directId) return { id: directId };
+
+    const historyId = [...input.history]
+      .reverse()
+      .map((turn) => turn.content.match(ORDER_ID_PATTERN)?.[0])
+      .find(Boolean);
+    if (historyId && /\b(?:it|that order|same order)\b/i.test(lower)) {
+      return { id: historyId };
+    }
+
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/orders`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      if (!response.ok) {
+        return { error: `Order lookup failed (${response.status}). Please try again.` };
+      }
+      const data = (await response.json()) as {
+        orders?: Array<{ id: string; status: string }>;
+      };
+      const orders = data.orders ?? [];
+      const latest =
+        orders.find((order) =>
+          ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"].includes(
+            order.status
+          )
+        ) ?? orders[0];
+      return latest ? { id: latest.id } : {};
+    } catch (error) {
+      return {
+        error: `Order lookup failed: ${
+          error instanceof Error ? error.message : "service unavailable"
+        }`,
+      };
+    }
+  }
+
+  async function getSafeAlternatives(): Promise<{
+    alternatives: string[];
+    lookupFailed: boolean;
+  }> {
+    const wantJain = profile.diet === "jain";
+    const searchRes = await call("search_restaurants", {
+      city: profile.city,
+      ...(profile.diet === "veg" || wantJain ? { veg: true } : {}),
+      ...(wantJain ? { jain: true } : {}),
+    });
+    if (searchRes.isError) return { alternatives: [], lookupFailed: true };
+    const restaurants = (searchRes.data.restaurants ?? []) as Array<{
+      id: string;
+    }>;
+    const alternatives: string[] = [];
+    let lookupFailed = false;
+    for (const restaurant of restaurants.slice(0, 3)) {
+      const menuRes = await call("get_menu", { restaurantId: restaurant.id });
+      if (menuRes.isError) {
+        lookupFailed = true;
+        continue;
+      }
+      const dishes = (menuRes.data.dishes ?? []) as Array<{
+        name: string;
+        blockedReason?: string | null;
+      }>;
+      for (const dish of dishes) {
+        if (!dish.blockedReason && !alternatives.includes(dish.name)) {
+          alternatives.push(dish.name);
+          if (alternatives.length === 3) {
+            return { alternatives, lookupFailed };
+          }
+        }
+      }
+    }
+    return { alternatives, lookupFailed };
+  }
+
+  // Lifecycle intents take precedence over discovery and cart mutation.
+  if (isCancellationIntent(text)) {
+    const resolved = await resolveOrderId();
+    if (resolved.error) {
+      return {
+        reply: resolved.error,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    if (!resolved.id) {
+      return {
+        reply: "I couldn't find an order to cancel. Which order ID should I use?",
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+
+    const cancelRes = await call("cancel_order", { orderId: resolved.id });
+    if (cancelRes.isError) {
+      const details = cancelRes.data.details as
+        | { status?: string; body?: { status?: string } }
+        | undefined;
+      const status = details?.body?.status ?? details?.status;
+      return {
+        reply: status
+          ? `Order **${resolved.id}** is already **${status}** and cannot be cancelled.`
+          : `Could not cancel order **${resolved.id}**: ${String(cancelRes.data.error ?? "not cancellable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const ord = cancelRes.data.order as Record<string, unknown>;
+    onOrder({ id: ord.id, status: ord.status, updatedAt: ord.updated_at });
+    return {
+      reply: `Order **${ord.id}** has been **CANCELLED**.`,
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
+
+  const bareOrderId = text.match(ORDER_ID_PATTERN)?.[0];
+  const previousAssistantAskedToCancel = [...input.history]
+    .reverse()
+    .find((turn) => turn.role === "assistant")
+    ?.content.match(/\bwhich order(?: ID)? would you like me to cancel\b/i);
+  if (bareOrderId && previousAssistantAskedToCancel) {
+    const cancelRes = await call("cancel_order", { orderId: bareOrderId });
+    if (cancelRes.isError) {
+      const details = cancelRes.data.details as
+        | { status?: string; body?: { status?: string } }
+        | undefined;
+      const status = details?.body?.status ?? details?.status;
+      return {
+        reply: status
+          ? `Order **${bareOrderId}** is already **${status}** and cannot be cancelled.`
+          : `Could not cancel order **${bareOrderId}**: ${String(cancelRes.data.error ?? "not cancellable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const ord = cancelRes.data.order as Record<string, unknown>;
+    onOrder({ id: ord.id, status: ord.status, updatedAt: ord.updated_at });
+    return {
+      reply: `Order **${ord.id}** has been **CANCELLED**.`,
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
+
+  if (isTrackingIntent(text)) {
+    const resolved = await resolveOrderId();
+    if (resolved.error) {
+      return {
+        reply: resolved.error,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    if (!resolved.id) {
+      return {
+        reply: "I couldn't find a recent order to track.",
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const trackRes = await call("track_order", { orderId: resolved.id });
+    if (trackRes.isError) {
+      return {
+        reply: `I couldn't find order **${resolved.id}**: ${String(trackRes.data.error ?? "not found")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const ord = trackRes.data.order as Record<string, unknown>;
+    onOrder({
+      id: ord.id,
+      restaurantId: ord.restaurant_id,
+      status: ord.status,
+      totalInr: ord.total_inr,
+      etaMins: ord.eta_mins,
+      createdAt: ord.created_at,
+      updatedAt: ord.updated_at,
+    });
+    return {
+      reply: `Order **${ord.id}** is currently **${ord.status}** (ETA **~${ord.eta_mins} mins**).`,
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
+
+  if (isCheckoutIntent(text) && !isExplicitAddIntent(text)) {
+    const previewRes = await call("preview_order", {});
+    if (previewRes.isError) {
+      return {
+        reply: `Cannot preview order yet: ${String(previewRes.data.error ?? "your cart is empty")}.`,
+        pendingPreview: null,
+        highValueAcknowledged: false,
+      };
+    }
+    const preview = previewRes.data as unknown as WebPreviewState;
+    onPreview(preview);
+    const itemsList = preview.items
+      .map((i) => `- ${i.quantity}× ${i.name} — ₹${i.line_total_inr}`)
+      .join("\n");
+    const confirmationText = preview.requires_high_value_ack
+      ? `\n\n⚠️ **High-value order** (subtotal > ₹2,000): please reply **"yes"** twice to confirm.`
+      : `\n\nReply **"yes"** to place this order.`;
+    return {
+      reply: `Here is your order preview from **${preview.restaurant_name}**:\n${itemsList}\n\nSubtotal: **₹${preview.subtotal_inr}** · Tax: **₹${preview.taxes_inr}** · Delivery: **₹${preview.delivery_fee_inr}** · Total: **₹${preview.total_inr}** (ETA ~${preview.eta_mins} mins).${confirmationText}`,
+      pendingPreview: preview,
+      highValueAcknowledged: false,
+    };
   }
 
   // 1. Explicit confirmation for pending preview
@@ -182,8 +482,7 @@ export async function runGenieTurn(
       createdAt: order.created_at,
       updatedAt: order.updated_at,
     });
-    const refreshedCart = await call("view_cart", {});
-    if (!refreshedCart.isError) onCart(refreshedCart.data);
+    await refreshCart();
     onPreview(null);
 
     return {
@@ -193,97 +492,16 @@ export async function runGenieTurn(
     };
   }
 
-  // 2. Cancel order
-  if (/\bcancel\b/.test(lower)) {
-    const idMatch = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    if (!idMatch) {
-      return {
-        reply: "Which order ID would you like to cancel?",
-        pendingPreview,
-        highValueAcknowledged,
-      };
-    }
-    const cancelRes = await call("cancel_order", { orderId: idMatch[0] });
-    if (cancelRes.isError) {
-      return {
-        reply: `Could not cancel order: ${String(cancelRes.data.error ?? "not cancellable")}.`,
-        pendingPreview,
-        highValueAcknowledged,
-      };
-    }
-    const ord = cancelRes.data.order as Record<string, unknown>;
-    onOrder({ id: ord.id, status: ord.status, updatedAt: ord.updated_at });
-    return {
-      reply: `Order **${ord.id}** has been **CANCELLED**.`,
-      pendingPreview,
-      highValueAcknowledged,
-    };
-  }
-
-  // 3. Track order
-  if (/\btrack\b|\bstatus\b/.test(lower)) {
-    const idMatch = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    if (!idMatch) {
-      return {
-        reply: "Please share the order ID you'd like me to track.",
-        pendingPreview,
-        highValueAcknowledged,
-      };
-    }
-    const trackRes = await call("track_order", { orderId: idMatch[0] });
-    if (trackRes.isError) {
-      return {
-        reply: `I couldn't find that order: ${String(trackRes.data.error ?? "not found")}.`,
-        pendingPreview,
-        highValueAcknowledged,
-      };
-    }
-    const ord = trackRes.data.order as Record<string, unknown>;
-    onOrder({
-      id: ord.id,
-      restaurantId: ord.restaurant_id,
-      status: ord.status,
-      totalInr: ord.total_inr,
-      etaMins: ord.eta_mins,
-      createdAt: ord.created_at,
-      updatedAt: ord.updated_at,
-    });
-    return {
-      reply: `Order **${ord.id}** is currently **${ord.status}** (ETA **~${ord.eta_mins} mins**).`,
-      pendingPreview,
-      highValueAcknowledged,
-    };
-  }
-
-  // 4. Preview / checkout
-  if (/\bpreview\b|\bcheckout\b|\bplace order\b|\bbuy now\b/.test(lower)) {
-    const previewRes = await call("preview_order", {});
-    if (previewRes.isError) {
-      return {
-        reply: `Cannot preview order yet: ${String(previewRes.data.error ?? "your cart is empty")}. Tell me what you'd like to eat!`,
-        pendingPreview: null,
-        highValueAcknowledged: false,
-      };
-    }
-    const preview = previewRes.data as unknown as WebPreviewState;
-    onPreview(preview);
-    const itemsList = preview.items
-      .map((i) => `- ${i.quantity}× ${i.name} — ₹${i.line_total_inr}`)
-      .join("\n");
-    const highValueNote = preview.requires_high_value_ack
-      ? `\n\n⚠️ **High-value order** (subtotal > ₹2,000): please reply **"yes"** twice to confirm.`
-      : `\n\nReply **"yes"** to place this order.`;
-
-    return {
-      reply: `Here is your order preview from **${preview.restaurant_name}**:\n${itemsList}\n\nSubtotal: **₹${preview.subtotal_inr}** · Tax: **₹${preview.taxes_inr}** · Delivery: **₹${preview.delivery_fee_inr}** · Total: **₹${preview.total_inr}** (ETA ~${preview.eta_mins} mins).${highValueNote}`,
-      pendingPreview: preview,
-      highValueAcknowledged: false,
-    };
-  }
-
-  // 5. Multi-turn edit: "swap X for something less spicy"
+  // Cart edit: "swap X for something less spicy"
   if (/\bswap\b|\breplace\b/.test(lower) && /\bless spicy\b|\bmilder\b/.test(lower)) {
     const cartRes = await call("view_cart", {});
+    if (cartRes.isError) {
+      return {
+        reply: `I couldn't load your cart: ${String(cartRes.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
     const items = (cartRes.data.items ?? []) as Array<{
       dishId: string;
       name: string;
@@ -298,7 +516,32 @@ export async function runGenieTurn(
       };
     }
 
+    const requestedItem = lower.match(
+      /\b(?:swap|replace)\s+(?:the\s+)?(.+?)\s+(?:for|with)\b/
+    )?.[1];
+    const matchingItems = requestedItem
+      ? items.filter((item) =>
+          item.name.toLowerCase().includes(requestedItem.trim())
+        )
+      : items;
+    if (matchingItems.length !== 1) {
+      return {
+        reply: matchingItems.length === 0
+          ? `I couldn't find **${requestedItem ?? "that item"}** in your cart.`
+          : "Which cart item would you like me to replace?",
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+
     const menuRes = await call("get_menu", { restaurantId: rest.id });
+    if (menuRes.isError) {
+      return {
+        reply: `I couldn't load the menu to find a safe replacement: ${String(menuRes.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
     const dishes = (menuRes.data.dishes ?? []) as Array<{
       id: string;
       name: string;
@@ -306,7 +549,7 @@ export async function runGenieTurn(
       price_inr: number;
       blockedReason: string | null;
     }>;
-    const currentItem = items[0];
+    const currentItem = matchingItems[0];
     const currentDish = dishes.find((d) => d.id === currentItem.dishId);
     const maxSpice = currentDish ? currentDish.spice_level - 1 : 2;
     const milder = dishes
@@ -321,20 +564,20 @@ export async function runGenieTurn(
       };
     }
 
-    await apiDeleteCartItem(apiBaseUrl, bearerToken, currentItem.dishId);
-    const addRes = await call("add_to_cart", {
-      restaurantId: rest.id,
-      dishId: milder.id,
+    const replaceRes = await call("replace_cart_item", {
+      dishId: currentItem.dishId,
+      replacementDishId: milder.id,
       quantity: currentItem.quantity,
     });
-    if (addRes.isError) {
+    if (replaceRes.isError) {
       return {
-        reply: `Could not swap dish: ${String(addRes.data.error ?? "guardrail violation")}.`,
+        reply: `Could not swap **${currentItem.name}**: ${String(replaceRes.data.error ?? "cart update failed")}.`,
         pendingPreview,
         highValueAcknowledged,
       };
     }
-    onCart(addRes.data);
+    onCart(normalizeCartData(replaceRes.data));
+    await refreshCart();
     onPreview(null);
     return {
       reply: `Swapped **${currentItem.name}** for **${milder.name}** (spice ${milder.spice_level}/5, ₹${milder.price_inr}) from **${rest.name}**. Want me to preview the updated order?`,
@@ -345,8 +588,23 @@ export async function runGenieTurn(
 
   // 6. Multi-turn edit: "make it two" / quantity change
   const requestedQty = parseQuantityRequest(text);
+  if (requestedQty === null && hasExplicitQuantity(text)) {
+    return {
+      reply: "I can't add that quantity: the supported limit is 1–50 per dish. Your cart is unchanged.",
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
   if (requestedQty !== null && !/\border\b|\bbiryani\b|\bcurry\b|\bdosa\b/.test(lower)) {
     const cartRes = await call("view_cart", {});
+    if (cartRes.isError) {
+      return {
+        reply: `I couldn't load your cart: ${String(cartRes.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+
     const items = (cartRes.data.items ?? []) as Array<{
       dishId: string;
       name: string;
@@ -359,7 +617,18 @@ export async function runGenieTurn(
         highValueAcknowledged,
       };
     }
-    const target = items[items.length - 1];
+    const namedItem = items.filter((item) =>
+      lower.includes(item.name.toLowerCase())
+    );
+    const candidates = namedItem.length > 0 ? namedItem : items;
+    if (candidates.length !== 1) {
+      return {
+        reply: "Which cart item would you like me to change the quantity for?",
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const target = candidates[0];
     const updated = await apiPatchCartQty(
       apiBaseUrl,
       bearerToken,
@@ -373,26 +642,27 @@ export async function runGenieTurn(
         highValueAcknowledged,
       };
     }
-    const viewAfter = await call("view_cart", {});
-    if (!viewAfter.isError) onCart(viewAfter.data);
+    const viewAfter = await refreshCart();
+    if (!viewAfter) {
+      return {
+        reply: `Updated **${target.name}**, but I couldn't refresh the cart snapshot. Please check your cart before continuing.`,
+        pendingPreview: null,
+        highValueAcknowledged: false,
+      };
+    }
     onPreview(null);
     return {
-      reply: `Updated **${target.name}** to **${requestedQty}×** (subtotal **₹${viewAfter.data.subtotal_inr ?? 0}**). Ready for an order preview?`,
+      reply: `Updated **${target.name}** to **${requestedQty}×** (subtotal **₹${viewAfter.subtotal_inr ?? 0}**). Ready for an order preview?`,
       pendingPreview: null,
       highValueAcknowledged: false,
     };
   }
 
   // 7. Ambiguous request -> ask ONE concise clarifying question
-  if (
-    /^(something nice|surprise me|food|hungry|idk|anything|what should i eat)[!.?]*$/i.test(
-      text
-    ) ||
-    text.split(/\s+/).length <= 2 && !parseCuisineHint(text) && !/\bview cart\b|\bcart\b/.test(lower)
-  ) {
+  if (isUnderspecifiedFoodRequest(text)) {
     return {
       reply:
-        "What cuisine and approximate budget (in ₹) are you in the mood for?",
+        "What dish or cuisine are you craving?",
       pendingPreview,
       highValueAcknowledged,
     };
@@ -401,7 +671,14 @@ export async function runGenieTurn(
   // 8. View cart
   if (/\bview cart\b|\bmy cart\b|\bcart\b/.test(lower)) {
     const cartRes = await call("view_cart", {});
-    if (!cartRes.isError) onCart(cartRes.data);
+    if (cartRes.isError) {
+      return {
+        reply: `I couldn't load your cart: ${String(cartRes.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    onCart(normalizeCartData(cartRes.data));
     const count = Number(cartRes.data.item_count ?? 0);
     if (count === 0) {
       return {
@@ -417,19 +694,71 @@ export async function runGenieTurn(
     };
   }
 
-  // 9. Search + guardrail-checked discovery / auto-add + preview
-  const maxPrice = parseMaxPrice(text) ?? profile.defaultBudgetInr ?? undefined;
+  // 9. Resolve an explicitly requested item without substituting a fallback.
+  const wantsAdd = isExplicitAddIntent(text);
+  const maxEta = parseMaxEta(text);
   const cuisine = parseCuisineHint(text);
   const wantSpicy = /\bspicy\b/.test(lower);
-  const wantJain = profile.diet === "jain" || /\bjain\b/.test(lower);
-  const wantVeg = profile.diet === "veg" || wantJain || /\bveg\b|\bvegetarian\b/.test(lower);
+  const requestedQuery = extractDishQuery(text);
+  const wantsMostExpensive = /\bmost expensive\b|\bpriciest\b|\bhighest priced\b/i.test(
+    text
+  );
+  const maxPrice =
+    parseMaxPrice(text) ??
+    (wantsMostExpensive ? undefined : profile.defaultBudgetInr ?? undefined);
+
+  if (!wantsAdd) {
+    return {
+      reply: "Which specific dish would you like me to add?",
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
+  if (!requestedQuery && !wantsMostExpensive) {
+    return {
+      reply: "Which dish would you like me to add?",
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
+
+  const requestedAllergen =
+    profile.allergens.some((allergen) => normalizeAllergen(allergen) === "peanut") &&
+    /\bpeanuts?|groundnuts?|moongphali\b/i.test(text);
+  const requestedNonVeg =
+    ["veg", "jain", "eggetarian"].includes(profile.diet) &&
+    /\b(chicken|mutton|lamb|beef|pork|fish|prawn|prawns|shrimp|meat)\b/i.test(
+      text
+    );
+  const requestedJainViolation =
+    profile.diet === "jain" && /\bonions?\b|\bgarlic\b/i.test(text);
+
+  if (requestedAllergen || requestedNonVeg || requestedJainViolation) {
+    const dietLabel = profile.diet === "veg" ? "vegetarian" : profile.diet;
+    const reason = requestedAllergen
+      ? "Peanut/groundnut conflicts with your peanut allergen profile."
+      : requestedNonVeg
+        ? `The requested non-vegetarian dish conflicts with your ${dietLabel} diet.`
+        : "Onion and garlic conflict with your Jain diet.";
+    const alternativeResult = await getSafeAlternatives();
+    const alternativesText = alternativeResult.alternatives.length
+      ? ` Safe alternatives: ${alternativeResult.alternatives.join(", ")}.`
+      : alternativeResult.lookupFailed
+        ? " I couldn't load safe menu alternatives right now."
+        : " I couldn't find a safe menu alternative right now.";
+    return {
+      reply: `I blocked that request because ${reason}${alternativesText}`,
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
 
   const searchRes = await call("search_restaurants", {
     city: profile.city,
     ...(cuisine ? { cuisine } : {}),
-    ...(wantVeg ? { veg: true } : {}),
-    ...(wantJain ? { jain: true } : {}),
     ...(maxPrice ? { maxPrice } : {}),
+    ...(maxEta !== undefined ? { maxEta } : {}),
+    ...(requestedQuery ? { q: requestedQuery } : {}),
   });
 
   if (searchRes.isError) {
@@ -440,7 +769,7 @@ export async function runGenieTurn(
     };
   }
 
-  const restaurants = (searchRes.data.restaurants ?? []) as Array<{
+  let restaurants = (searchRes.data.restaurants ?? []) as Array<{
     id: string;
     name: string;
     rating: number;
@@ -448,6 +777,34 @@ export async function runGenieTurn(
     description: string;
     prompt_injection_detected?: boolean;
   }>;
+
+  if (restaurants.length === 0 && maxEta !== undefined) {
+    const unrestrictedEtaRes = await call("search_restaurants", {
+      city: profile.city,
+      ...(cuisine ? { cuisine } : {}),
+      ...(maxPrice ? { maxPrice } : {}),
+      ...(requestedQuery ? { q: requestedQuery } : {}),
+    });
+    if (!unrestrictedEtaRes.isError) {
+      const available = (unrestrictedEtaRes.data.restaurants ?? []) as typeof restaurants;
+      if (available.length > 0) {
+        const fastest = [...available].sort(
+          (a, b) => (a.eta_mins ?? Number.MAX_SAFE_INTEGER) - (b.eta_mins ?? Number.MAX_SAFE_INTEGER)
+        )[0];
+        return {
+          reply: `The fastest open restaurant matching your request is **${fastest.name}** at about **${fastest.eta_mins ?? "an unknown number of"} minutes**, which exceeds your ${maxEta}-minute target. Would you like to proceed with it or relax the filters?`,
+          pendingPreview,
+          highValueAcknowledged,
+        };
+      }
+    } else {
+      return {
+        reply: `I couldn't check restaurants against your ETA target: ${String(unrestrictedEtaRes.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+  }
 
   if (restaurants.length === 0) {
     return {
@@ -457,74 +814,140 @@ export async function runGenieTurn(
     };
   }
 
-  // Look for a safe dish in the top matching restaurants
-  const topRestaurant = restaurants[0];
-  const menuRes = await call("get_menu", { restaurantId: topRestaurant.id });
-  const dishes = (menuRes.data.dishes ?? []) as Array<{
-    id: string;
-    name: string;
-    price_inr: number;
-    spice_level: number;
-    rating: number;
-    blockedReason: string | null;
-  }>;
-
-  const safeDishes = dishes.filter((d) => {
-    if (d.blockedReason) return false;
-    if (maxPrice && d.price_inr > maxPrice) return false;
+  const menuResults = await Promise.all(
+    restaurants.map(async (restaurant) => ({
+      restaurant,
+      result: await call("get_menu", { restaurantId: restaurant.id }),
+    }))
+  );
+  const catalogDishes = menuResults.flatMap(({ restaurant, result }) => {
+    if (result.isError) return [];
+    return ((result.data.dishes ?? []) as Array<{
+      id: string;
+      name: string;
+      description?: string | null;
+      price_inr: number;
+      spice_level: number;
+      rating: number;
+      blockedReason: string | null;
+    }>).map((dish) => ({ ...dish, restaurant }));
+  });
+  const menuLookupFailed = menuResults.some(({ result }) => result.isError);
+  const requestedTokens = requestedQuery
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token.length > 2);
+  const matchesRequestedDish = (dish: (typeof catalogDishes)[number]) => {
+    const searchable = `${dish.name} ${dish.description ?? ""}`.toLowerCase();
+    return requestedTokens.every((token) => searchable.includes(token));
+  };
+  const explicitCandidates = catalogDishes.filter(matchesRequestedDish);
+  const safeDishes = catalogDishes.filter((dish) => {
+    if (dish.blockedReason) return false;
+    if (maxPrice !== undefined && dish.price_inr > maxPrice) return false;
     return true;
   });
 
-  safeDishes.sort((a, b) => {
-    if (wantSpicy && b.spice_level !== a.spice_level) {
-      return b.spice_level - a.spice_level;
-    }
-    return b.rating - a.rating || a.price_inr - b.price_inr;
-  });
+  let chosen: (typeof catalogDishes)[number] | undefined;
+  if (wantsMostExpensive) {
+    chosen = safeDishes.sort((a, b) => b.price_inr - a.price_inr)[0];
+  } else {
+    chosen = explicitCandidates
+      .filter((dish) => safeDishes.some((safe) => safe.id === dish.id))
+      .sort((a, b) => {
+        if (wantSpicy && b.spice_level !== a.spice_level) {
+          return b.spice_level - a.spice_level;
+        }
+        return b.rating - a.rating || a.price_inr - b.price_inr;
+      })[0];
+  }
 
-  if (safeDishes.length === 0) {
-    const blockedCount = dishes.filter((d) => d.blockedReason).length;
+  if (!chosen && explicitCandidates.length > 0) {
+    const blocked = explicitCandidates.find((dish) => dish.blockedReason);
+    if (blocked) {
+      return {
+        reply: `I blocked **${blocked.name}** because it violates your diet or allergen profile: ${blocked.blockedReason}. I won't substitute a different dish without your permission.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+  }
+  if (!chosen) {
+    if (menuLookupFailed) {
+      return {
+        reply: "I couldn't load every matching menu to verify the requested dish. Your cart is unchanged; please try again.",
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
     return {
-      reply: `I checked **${topRestaurant.name}** (${blockedCount} item(s) blocked by your diet/allergen profile), and none fit your current budget/filters. Want me to try a slightly higher budget?`,
+      reply: `I couldn't find the requested dish **${requestedQuery}** in an open menu. I haven't changed your cart.`,
       pendingPreview,
       highValueAcknowledged,
     };
   }
 
-  const chosen = safeDishes[0];
   const qty = requestedQty ?? 1;
   const addRes = await call("add_to_cart", {
-    restaurantId: topRestaurant.id,
+    restaurantId: chosen.restaurant.id,
     dishId: chosen.id,
     quantity: qty,
-    clearCart: true,
   });
 
   if (addRes.isError) {
+    const details = addRes.data.details as
+      | {
+          code?: string;
+          reason?: string;
+          alternatives?: string[];
+        }
+      | undefined;
+    if (details?.code === "GUARDRAIL_VIOLATION") {
+      const alternatives =
+        details.alternatives?.length
+          ? ` Safe alternatives: ${details.alternatives.join(", ")}.`
+          : "";
+      return {
+        reply: `I blocked **${chosen.name}** because ${details.reason ?? addRes.data.error}.${alternatives}`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
     return {
-      reply: `I blocked **${chosen.name}** for your safety: ${String(addRes.data.error ?? "guardrail violation")}.`,
+      reply: `I couldn't add **${chosen.name}**: ${String(addRes.data.error ?? "cart update failed")}. Your existing cart was not replaced.`,
       pendingPreview,
       highValueAcknowledged,
     };
   }
-  onCart(addRes.data);
+  const cartSnapshot = await refreshCart();
+  if (!cartSnapshot) {
+    return {
+      reply: `Added **${qty}× ${chosen.name}**, but I couldn't refresh the authoritative cart snapshot. Please check the cart before continuing.`,
+      pendingPreview: null,
+      highValueAcknowledged: false,
+    };
+  }
+  onPreview(null);
 
-  const previewRes = await call("preview_order", {});
-  if (!previewRes.isError) {
+  if (/\bplace\s+(?:the\s+)?order\b|\bimmediately\b|\bright away\b/i.test(text)) {
+    const previewRes = await call("preview_order", {});
+    if (previewRes.isError) {
+      return {
+        reply: `Added **${qty}× ${chosen.name}**. I couldn't generate the required order preview: ${String(previewRes.data.error ?? "service unavailable")}.`,
+        pendingPreview: null,
+        highValueAcknowledged: false,
+      };
+    }
     const preview = previewRes.data as unknown as WebPreviewState;
     onPreview(preview);
-    const highValueWarn = preview.requires_high_value_ack
-      ? `\n\n⚠️ **High-value order** (subtotal > ₹2,000): reply **"yes"** twice to confirm.`
-      : `\n\nReply **"yes"** to place this order, or ask to edit (e.g. *"make it two"* or *"swap for something less spicy"*).`;
     return {
-      reply: `I found a safe match at **${topRestaurant.name}** and added **${qty}× ${chosen.name}** (₹${chosen.price_inr} each, spice ${chosen.spice_level}/5).\n\nOrder preview — Subtotal: **₹${preview.subtotal_inr}** · Tax: **₹${preview.taxes_inr}** · Delivery: **₹${preview.delivery_fee_inr}** · Total: **₹${preview.total_inr}** (ETA ~${preview.eta_mins} mins).${highValueWarn}`,
+      reply: `Added **${qty}× ${chosen.name}** to your cart. Here is the required preview: subtotal **₹${preview.subtotal_inr}**, total **₹${preview.total_inr}**. ${preview.requires_high_value_ack ? "This high-value order requires two explicit confirmations." : "Please reply yes to place the order."}`,
       pendingPreview: preview,
       highValueAcknowledged: false,
     };
   }
-
   return {
-    reply: `Added **${qty}× ${chosen.name}** from **${topRestaurant.name}** (₹${chosen.price_inr}). Say **"preview"** to see your total before ordering.`,
+    reply: `Added **${qty}× ${chosen.name}** from **${chosen.restaurant.name}** (₹${chosen.price_inr} each). Your cart subtotal is **₹${cartSnapshot.subtotal_inr}**. Say **"preview"** to see the total before ordering.`,
     pendingPreview: null,
     highValueAcknowledged: false,
   };

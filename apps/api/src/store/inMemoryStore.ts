@@ -223,6 +223,43 @@ export class InMemoryCommerceStore implements CommerceStore {
     return this.getCartWithDetails(userId);
   }
 
+  async replaceCartItem(input: {
+    userId: string;
+    dishId: string;
+    replacementDishId: string;
+    quantity: number;
+    unitPriceInr: number;
+  }): Promise<CartWithDetails | null> {
+    const cart = this.carts.get(input.userId);
+    if (!cart) return null;
+    const list = this.cartItems.get(cart.id) ?? [];
+    const currentIdx = list.findIndex((item) => item.dishId === input.dishId);
+    if (currentIdx < 0) return null;
+
+    const current = list[currentIdx];
+    const remaining = list.filter((item) => item.dishId !== input.dishId);
+    const replacement = remaining.find(
+      (item) => item.dishId === input.replacementDishId
+    );
+    if (replacement) {
+      replacement.quantity += input.quantity;
+      replacement.unitPriceInr = input.unitPriceInr;
+    } else {
+      remaining.push({
+        id: randomUUID(),
+        cartId: cart.id,
+        dishId: input.replacementDishId,
+        quantity: input.quantity,
+        unitPriceInr: input.unitPriceInr,
+      });
+    }
+    this.cartItems.set(cart.id, remaining);
+    this.carts.set(input.userId, { ...cart, updatedAt: new Date() });
+    const details = await this.getCartWithDetails(input.userId);
+    if (!details) throw new Error(`Failed to load cart after replacing ${current.dishId}`);
+    return details;
+  }
+
   async deleteCartItem(
     userId: string,
     dishId: string

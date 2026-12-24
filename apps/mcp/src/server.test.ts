@@ -355,7 +355,7 @@ describe("Twiggy Genie MCP Server (Streamable HTTP)", () => {
     expect(invalid.status).toBe(401);
   });
 
-  it("exposes all 8 tools, sanitizes prompt injections, enforces guardrails, and completes order lifecycle", async () => {
+  it("exposes all 9 tools, sanitizes prompt injections, enforces guardrails, and completes order lifecycle", async () => {
     const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
       requestInit: {
         headers: { Authorization: `Bearer ${VALID_TOKEN}` },
@@ -364,7 +364,7 @@ describe("Twiggy Genie MCP Server (Streamable HTTP)", () => {
     const client = new Client({ name: "mcp-test-client", version: "0.1.0" });
     await client.connect(transport);
 
-    // 1. All 8 exact tools registered
+    // 1. All 9 exact tools registered
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
       "add_to_cart",
@@ -372,6 +372,7 @@ describe("Twiggy Genie MCP Server (Streamable HTTP)", () => {
       "get_menu",
       "place_order",
       "preview_order",
+      "replace_cart_item",
       "search_restaurants",
       "track_order",
       "view_cart",
@@ -408,21 +409,35 @@ describe("Twiggy Genie MCP Server (Streamable HTTP)", () => {
       arguments: { restaurantId: "R001", dishId: "D0002", quantity: 1 },
     });
     expect(dietBlock.isError).toBe(true);
-    expect(parseToolJson(dietBlock).details).toMatchObject({ code: "DIET_VIOLATION" });
+    expect(parseToolJson(dietBlock).details).toMatchObject({
+      code: "GUARDRAIL_VIOLATION",
+      constraintCode: "DIET_VIOLATION",
+      reason: expect.stringMatching(/non-veg/i),
+      alternatives: ["Plain Dosa"],
+    });
 
     const allergenBlock = await client.callTool({
       name: "add_to_cart",
       arguments: { restaurantId: "R001", dishId: "D0003", quantity: 1 },
     });
     expect(allergenBlock.isError).toBe(true);
-    expect(parseToolJson(allergenBlock).details).toMatchObject({ code: "ALLERGEN_CONFLICT" });
+    expect(parseToolJson(allergenBlock).details).toMatchObject({
+      code: "GUARDRAIL_VIOLATION",
+      constraintCode: "ALLERGEN_CONFLICT",
+      reason: expect.stringMatching(/peanut/i),
+      alternatives: ["Plain Dosa"],
+    });
 
     const closedBlock = await client.callTool({
       name: "add_to_cart",
       arguments: { restaurantId: "R099", dishId: "D0005", quantity: 1 },
     });
     expect(closedBlock.isError).toBe(true);
-    expect(parseToolJson(closedBlock).details).toMatchObject({ code: "RESTAURANT_CLOSED" });
+    expect(parseToolJson(closedBlock).details).toMatchObject({
+      code: "GUARDRAIL_VIOLATION",
+      constraintCode: "RESTAURANT_CLOSED",
+      reason: expect.stringMatching(/closed/i),
+    });
 
     // 5. Valid add_to_cart + view_cart + preview_order
     const addOk = await client.callTool({

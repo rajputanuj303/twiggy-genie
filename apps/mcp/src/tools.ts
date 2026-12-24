@@ -43,9 +43,27 @@ function errorResult(message: string, details?: unknown) {
 
 function handleApiError(err: unknown) {
   if (err instanceof CommerceApiError) {
+    const body =
+      err.body && typeof err.body === "object"
+        ? (err.body as Record<string, unknown>)
+        : undefined;
+    if (
+      body &&
+      ["DIET_VIOLATION", "ALLERGEN_CONFLICT", "RESTAURANT_CLOSED", "DISH_UNAVAILABLE"].includes(
+        String(body.code)
+      )
+    ) {
+      return errorResult(err.message, {
+        code: "GUARDRAIL_VIOLATION",
+        reason: err.message,
+        constraintCode: body.code,
+        violations: body.violations ?? [],
+        alternatives: [],
+      });
+    }
     return errorResult(err.message, {
       status: err.status,
-      ...(err.body && typeof err.body === "object" ? err.body : { body: err.body }),
+      ...(body ?? { body: err.body }),
     });
   }
   return errorResult(err instanceof Error ? err.message : "Unknown MCP tool error");
@@ -160,6 +178,14 @@ export const AddToCartSchema = z
     dishId: z.string().min(1),
     quantity: z.number().int().min(1).max(50).default(1),
     clearCart: z.boolean().optional().default(false),
+  })
+  .strict();
+
+export const ReplaceCartItemSchema = z
+  .object({
+    dishId: z.string().min(1),
+    replacementDishId: z.string().min(1),
+    quantity: z.number().int().min(1).max(50),
   })
   .strict();
 
@@ -310,11 +336,19 @@ export function buildTwiggyMcpServer(
         );
 
         if (violations.length > 0) {
+          const alternatives = menuRes.dishes
+            .filter((candidate) => candidate.id !== dish.id && !candidate.blockedReason)
+            .slice(0, 3)
+            .map((candidate) => sanitizeField(candidate.name).text ?? candidate.id);
+          const reason = violations.map((v) => v.message).join(" ");
           return errorResult(
-            violations.map((v) => v.message).join(" "),
+            reason,
             {
-              code: violations[0].code,
+              code: "GUARDRAIL_VIOLATION",
+              reason,
+              constraintCode: violations[0].code,
               violations,
+              alternatives,
             }
           );
         }
@@ -355,7 +389,55 @@ export function buildTwiggyMcpServer(
     }
   );
 
-  // 4. view_cart
+  // 4. replace_cart_item
+  server.tool(
+    "replace_cart_item",
+    "Atomically replace one specific item in the authenticated user's cart and return the authoritative cart snapshot.",
+    ReplaceCartItemSchema.shape,
+    async (rawArgs) => {
+      const parsed = ReplaceCartItemSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        return errorResult("Invalid replace_cart_item arguments", parsed.error.flatten());
+      }
+      try {
+        const result = await api.post<{
+          cart: unknown;
+          restaurant: RawApiRestaurant | null;
+          items: Array<{
+            id: string;
+            dishId: string;
+            name: string;
+            quantity: number;
+            unitPriceInr: number;
+            lineTotalInr: number;
+          }>;
+          subtotalInr: number;
+          itemCount: number;
+        }>(
+          `/api/cart/items/${encodeURIComponent(parsed.data.dishId)}/replace`,
+          {
+            replacementDishId: parsed.data.replacementDishId,
+            quantity: parsed.data.quantity,
+          }
+        );
+        return okResult({
+          untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
+          cart: result.cart,
+          restaurant: result.restaurant ? sanitizeRestaurant(result.restaurant) : null,
+          items: result.items.map((item) => ({
+            ...item,
+            name: sanitizeField(item.name).text ?? item.dishId,
+          })),
+          subtotal_inr: result.subtotalInr,
+          item_count: result.itemCount,
+        });
+      } catch (err) {
+        return handleApiError(err);
+      }
+    }
+  );
+
+  // 5. view_cart
   server.tool(
     "view_cart",
     "View the authenticated user's current cart with sanitized item/restaurant names and subtotal.",

@@ -98,6 +98,11 @@ const UpdateCartItemSchema = z.object({
   quantity: z.number().int().min(0).max(50),
 });
 
+const ReplaceCartItemSchema = z.object({
+  replacementDishId: z.string().min(1),
+  quantity: z.number().int().min(1).max(50),
+});
+
 const PlaceOrderBodySchema = z.object({
   confirmationId: z.string().min(1),
   highValueConfirmed: z.boolean().optional().default(false),
@@ -814,6 +819,91 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       );
       if (updated === null && quantity > 0) {
         res.status(404).json({ error: `Dish ${dishId} not found in cart` });
+        return;
+      }
+      res.json(formatCartResponse(updated));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/cart/items/:dishId/replace", requireAuth, async (req, res, next) => {
+    try {
+      const parsed = ReplaceCartItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid cart replacement payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const dishId = paramString(req.params.dishId);
+      const { replacementDishId, quantity } = parsed.data;
+      if (dishId === replacementDishId) {
+        res.status(400).json({ error: "Replacement dish must differ from the current dish." });
+        return;
+      }
+
+      const currentCart = await store.getCartWithDetails(req.user!.id);
+      const currentItem = currentCart?.items.find((item) => item.dishId === dishId);
+      if (!currentCart || !currentItem) {
+        res.status(404).json({ error: `Dish ${dishId} not found in cart` });
+        return;
+      }
+
+      const replacement = await store.getDishById(replacementDishId);
+      if (!replacement) {
+        res.status(404).json({ error: `Dish ${replacementDishId} not found` });
+        return;
+      }
+      if (replacement.restaurantId !== currentCart.cart.restaurantId) {
+        res.status(409).json({
+          error: "Replacement dish must be from the cart's restaurant.",
+          code: "CART_RESTAURANT_CONFLICT",
+        });
+        return;
+      }
+      const restaurant = await store.getRestaurantById(replacement.restaurantId);
+      if (!restaurant) {
+        res.status(404).json({ error: "Restaurant not found" });
+        return;
+      }
+      const violations = checkDishSafety(
+        replacement,
+        { diet: req.user!.diet, allergens: req.user!.allergens },
+        restaurant
+      );
+      if (violations.length > 0) {
+        res.status(422).json({
+          error: violations.map((v) => v.message).join(" "),
+          code: violations[0].code,
+          violations,
+        });
+        return;
+      }
+
+      const destinationItem = currentCart.items.find(
+        (item) => item.dishId === replacementDishId
+      );
+      if (destinationItem && destinationItem.quantity + quantity > 50) {
+        res.status(400).json({
+          error: "Combined replacement quantity cannot exceed 50.",
+          code: "CART_QUANTITY_LIMIT",
+        });
+        return;
+      }
+      const updated = await store.replaceCartItem({
+        userId: req.user!.id,
+        dishId,
+        replacementDishId,
+        quantity,
+        unitPriceInr: replacement.priceInr,
+      });
+      if (!updated) {
+        res.status(409).json({
+          error: "Cart changed before the requested item could be replaced.",
+          code: "CART_MODIFIED",
+        });
         return;
       }
       res.json(formatCartResponse(updated));

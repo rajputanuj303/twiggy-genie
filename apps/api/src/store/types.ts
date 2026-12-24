@@ -179,6 +179,13 @@ export interface CommerceStore {
     dishId: string,
     quantity: number
   ): Promise<CartWithDetails | null>;
+  replaceCartItem(input: {
+    userId: string;
+    dishId: string;
+    replacementDishId: string;
+    quantity: number;
+    unitPriceInr: number;
+  }): Promise<CartWithDetails | null>;
   deleteCartItem(
     userId: string,
     dishId: string

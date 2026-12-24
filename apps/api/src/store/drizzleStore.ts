@@ -306,6 +306,57 @@ export class DrizzleCommerceStore implements CommerceStore {
     return this.getCartWithDetails(userId);
   }
 
+  async replaceCartItem(input: {
+    userId: string;
+    dishId: string;
+    replacementDishId: string;
+    quantity: number;
+    unitPriceInr: number;
+  }): Promise<CartWithDetails | null> {
+    const db = getDb();
+    const now = new Date();
+    const replaced = await db.transaction(async (tx) => {
+      const [cart] = await tx
+        .select()
+        .from(carts)
+        .where(eq(carts.userId, input.userId))
+        .limit(1);
+      if (!cart) return false;
+
+      const [current] = await tx
+        .select()
+        .from(cartItems)
+        .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, input.dishId)))
+        .limit(1);
+      if (!current) return false;
+
+      const removed = await tx
+        .delete(cartItems)
+        .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, input.dishId)))
+        .returning({ id: cartItems.id });
+      if (removed.length === 0) return false;
+      await tx
+        .insert(cartItems)
+        .values({
+          cartId: cart.id,
+          dishId: input.replacementDishId,
+          quantity: input.quantity,
+          unitPriceInr: input.unitPriceInr,
+        })
+        .onConflictDoUpdate({
+          target: [cartItems.cartId, cartItems.dishId],
+          set: {
+            quantity: sql`${cartItems.quantity} + ${input.quantity}`,
+            unitPriceInr: input.unitPriceInr,
+          },
+        });
+      await tx.update(carts).set({ updatedAt: now }).where(eq(carts.id, cart.id));
+      return true;
+    });
+
+    return replaced ? this.getCartWithDetails(input.userId) : null;
+  }
+
   async deleteCartItem(
     userId: string,
     dishId: string
