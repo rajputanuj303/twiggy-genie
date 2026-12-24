@@ -131,4 +131,12 @@ See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for full details.
 | Commerce API (`apps/api`) | `https://your-api.example.com` *(configure on deploy)* |
 | MCP Server (`apps/mcp`) | `https://your-mcp.example.com/mcp` *(configure on deploy)* |
 
-Set the API's `CORS_ORIGIN` to a comma-separated list of exact allowed web origins, including the canonical frontend and any Vercel preview deployments that need API access. Restart or redeploy the API after changing this setting.
+### API CORS
+
+Configure `CORS_ORIGINS` on the Render service `twiggy-api-cm7b` as a comma-separated list of browser origins, for example:
+
+```text
+https://twiggy-genie-murex-three.vercel.app,http://localhost:3000
+```
+
+The API also allows Vercel preview origins matching `https://twiggy-genie-<deployment>-rajputanuj303-7599s-projects.vercel.app`. `CORS_ORIGIN` remains a legacy fallback; do not use `*` because the API enables credentialed CORS. This repository has no `render.yaml`, so configure the variable in the Render dashboard and redeploy the API service.

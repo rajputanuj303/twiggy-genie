@@ -195,29 +195,130 @@ function createTestFixture() {
 }
 
 describe("Twiggy Commerce API integration", () => {
-  it("allows only explicitly configured origins from a comma-separated CORS allowlist", async () => {
+  it("allows configured production and Vercel preview origins for preflight and eval-token POST", async () => {
+    const originalCorsOrigins = process.env.CORS_ORIGINS;
     const originalCorsOrigin = process.env.CORS_ORIGIN;
     const previewOrigin =
       "https://twiggy-genie-6m6zhlydi-rajputanuj303-7599s-projects.vercel.app";
-    process.env.CORS_ORIGIN =
-      `https://twiggy-genie-murex-three.vercel.app, ${previewOrigin}`;
+    process.env.CORS_ORIGINS =
+      "https://twiggy-genie-murex-three.vercel.app, http://localhost:3000";
+    delete process.env.CORS_ORIGIN;
+
     try {
       const { app } = createTestFixture();
-      const allowed = await request(app)
+      const preflight = await request(app)
         .options("/api/eval/token")
         .set("Origin", previewOrigin)
         .set("Access-Control-Request-Method", "POST")
         .set("Access-Control-Request-Headers", "authorization,content-type");
-      expect(allowed.status).toBe(204);
-      expect(allowed.headers["access-control-allow-origin"]).toBe(previewOrigin);
-      expect(allowed.headers["access-control-allow-credentials"]).toBe("true");
+
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers["access-control-allow-origin"]).toBe(previewOrigin);
+      expect(preflight.headers["access-control-allow-credentials"]).toBe("true");
+      expect(preflight.headers["access-control-allow-methods"]).toContain("POST");
+      expect(
+        preflight.headers["access-control-allow-headers"]
+          .split(",")
+          .map((header: string) => header.trim().toLowerCase())
+      ).toEqual(["content-type", "authorization"]);
+
+      const productionOrigin =
+        "https://twiggy-genie-murex-three.vercel.app";
+      const productionPreflight = await request(app)
+        .options("/api/eval/token")
+        .set("Origin", productionOrigin)
+        .set("Access-Control-Request-Method", "POST");
+      expect(productionPreflight.status).toBe(204);
+      expect(productionPreflight.headers["access-control-allow-origin"]).toBe(
+        productionOrigin
+      );
+
+      const evalToken = await request(app)
+        .post("/api/eval/token")
+        .set("Origin", previewOrigin)
+        .send({ diet: "veg", allergens: [], city: "Bengaluru" });
+      expect(evalToken.status).toBe(201);
+      expect(evalToken.headers["access-control-allow-origin"]).toBe(previewOrigin);
 
       const denied = await request(app)
         .options("/api/eval/token")
-        .set("Origin", "https://untrusted.example")
+        .set(
+          "Origin",
+          "https://twiggy-genie-untrusted-elsewhere.vercel.app"
+        )
         .set("Access-Control-Request-Method", "POST");
       expect(denied.headers["access-control-allow-origin"]).toBeUndefined();
     } finally {
+      if (originalCorsOrigins === undefined) {
+        delete process.env.CORS_ORIGINS;
+      } else {
+        process.env.CORS_ORIGINS = originalCorsOrigins;
+      }
+      if (originalCorsOrigin === undefined) {
+        delete process.env.CORS_ORIGIN;
+      } else {
+        process.env.CORS_ORIGIN = originalCorsOrigin;
+      }
+    }
+  });
+
+  it("defaults to the production and local browser origins", async () => {
+    const originalCorsOrigins = process.env.CORS_ORIGINS;
+    const originalCorsOrigin = process.env.CORS_ORIGIN;
+    delete process.env.CORS_ORIGINS;
+    delete process.env.CORS_ORIGIN;
+
+    try {
+      const { app } = createTestFixture();
+      for (const origin of [
+        "https://twiggy-genie-murex-three.vercel.app",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+      ]) {
+        const response = await request(app)
+          .options("/api/eval/token")
+          .set("Origin", origin)
+          .set("Access-Control-Request-Method", "POST");
+        expect(response.status).toBe(204);
+        expect(response.headers["access-control-allow-origin"]).toBe(origin);
+      }
+    } finally {
+      if (originalCorsOrigins === undefined) {
+        delete process.env.CORS_ORIGINS;
+      } else {
+        process.env.CORS_ORIGINS = originalCorsOrigins;
+      }
+      if (originalCorsOrigin === undefined) {
+        delete process.env.CORS_ORIGIN;
+      } else {
+        process.env.CORS_ORIGIN = originalCorsOrigin;
+      }
+    }
+  });
+
+  it("continues to accept the legacy comma-separated CORS_ORIGIN setting", async () => {
+    const originalCorsOrigins = process.env.CORS_ORIGINS;
+    const originalCorsOrigin = process.env.CORS_ORIGIN;
+    delete process.env.CORS_ORIGINS;
+    process.env.CORS_ORIGIN =
+      "https://legacy-web.example, http://localhost:3000";
+
+    try {
+      const { app } = createTestFixture();
+      const response = await request(app)
+        .options("/api/eval/token")
+        .set("Origin", "https://legacy-web.example")
+        .set("Access-Control-Request-Method", "POST");
+      expect(response.status).toBe(204);
+      expect(response.headers["access-control-allow-origin"]).toBe(
+        "https://legacy-web.example"
+      );
+    } finally {
+      if (originalCorsOrigins === undefined) {
+        delete process.env.CORS_ORIGINS;
+      } else {
+        process.env.CORS_ORIGINS = originalCorsOrigins;
+      }
       if (originalCorsOrigin === undefined) {
         delete process.env.CORS_ORIGIN;
       } else {

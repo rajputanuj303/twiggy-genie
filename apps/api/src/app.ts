@@ -34,6 +34,13 @@ import {
 } from "./store/types.js";
 
 const API_VERSION = "0.1.0";
+const DEFAULT_CORS_ORIGINS = [
+  "https://twiggy-genie-murex-three.vercel.app",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+];
+const VERCEL_PREVIEW_ORIGIN =
+  /^https:\/\/twiggy-genie-[a-z0-9-]+-rajputanuj303-7599s-projects\.vercel\.app$/;
 const CONFIRMATION_TTL_SECONDS = Number(
   process.env.CONFIRMATION_TTL_SECONDS ?? 600
 );
@@ -196,8 +203,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   const healthCheck = options.healthCheck ?? checkDatabaseHealth;
 
   const app = express();
+  const configuredOrigins =
+    process.env.CORS_ORIGINS ?? process.env.CORS_ORIGIN;
   const allowedOrigins = new Set(
-    (process.env.CORS_ORIGIN ?? "http://localhost:3000")
+    (configuredOrigins ?? DEFAULT_CORS_ORIGINS.join(","))
       .split(",")
       .map((origin) => origin.trim())
       .filter(Boolean)
@@ -206,9 +215,17 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   app.use(
     cors({
       origin: (origin, callback) => {
-        callback(null, !origin || allowedOrigins.has(origin));
+        callback(
+          null,
+          !origin ||
+            allowedOrigins.has(origin) ||
+            VERCEL_PREVIEW_ORIGIN.test(origin)
+        );
       },
       credentials: true,
+      methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
+      allowedHeaders: ["Content-Type", "Authorization"],
+      optionsSuccessStatus: 204,
     })
   );
   app.use(express.json({ limit: "1mb" }));
