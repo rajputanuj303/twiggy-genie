@@ -1,0 +1,1198 @@
+import { randomBytes } from "node:crypto";
+import cors from "cors";
+import express from "express";
+import { z } from "zod";
+import {
+  DietSchema,
+  checkDishSafety,
+  checkRestaurantOpen,
+  computeCartHash,
+  computeEtaMins,
+  evaluateHighValueGuardrail,
+  isDishAllowedForDiet,
+  normalizeAllergen,
+  type HealthResponse,
+  type OrderItemSnapshot,
+} from "@twiggy/shared";
+import { checkDatabaseHealth } from "./db/index.js";
+import {
+  generateOpaqueToken,
+  hashOpaqueToken,
+  hashPassword,
+  resolveCityCoords,
+  signJwt,
+  verifyJwt,
+  verifyPassword,
+} from "./lib/auth.js";
+import { OrderSimulator } from "./lib/orderSimulator.js";
+import { DrizzleCommerceStore } from "./store/drizzleStore.js";
+import {
+  toPublicUser,
+  type CartWithDetails,
+  type CommerceStore,
+  type UserRecord,
+} from "./store/types.js";
+
+const API_VERSION = "0.1.0";
+const CONFIRMATION_TTL_SECONDS = Number(
+  process.env.CONFIRMATION_TTL_SECONDS ?? 600
+);
+const TAX_RATE = 0.05;
+const FREE_DELIVERY_SUBTOTAL_INR = 500;
+const STANDARD_DELIVERY_FEE_INR = 40;
+const CANCELLABLE_STATUSES = ["PLACED", "ACCEPTED", "PREPARING"] as const;
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: UserRecord;
+    }
+  }
+}
+
+const SignupBodySchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(6).max(128),
+  name: z.string().min(1).max(120),
+  address: z.string().max(500).nullable().optional(),
+  city: z.string().min(1).max(100),
+  lat: z.number().min(-90).max(90).nullable().optional(),
+  lng: z.number().min(-180).max(180).nullable().optional(),
+  diet: DietSchema.default("veg"),
+  allergens: z.array(z.string()).default([]),
+  default_budget_inr: z.number().int().positive().nullable().optional(),
+});
+
+const LoginBodySchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(1),
+  issueBearerToken: z.boolean().optional().default(true),
+  tokenLabel: z.string().min(1).max(80).optional().default("login"),
+});
+
+const UpdateProfileSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  address: z.string().max(500).nullable().optional(),
+  city: z.string().min(1).max(100).optional(),
+  lat: z.number().min(-90).max(90).nullable().optional(),
+  lng: z.number().min(-180).max(180).nullable().optional(),
+  diet: DietSchema.optional(),
+  allergens: z.array(z.string()).optional(),
+  default_budget_inr: z.number().int().positive().nullable().optional(),
+});
+
+const EvalTokenBodySchema = z.object({
+  diet: DietSchema,
+  allergens: z.array(z.string()).default([]),
+  city: z.string().min(1).max(100),
+  budget: z.number().int().positive().optional(),
+});
+
+const AddCartItemSchema = z.object({
+  dishId: z.string().min(1),
+  quantity: z.number().int().min(1).max(50).default(1),
+  clearCart: z.boolean().optional().default(false),
+});
+
+const UpdateCartItemSchema = z.object({
+  quantity: z.number().int().min(0).max(50),
+});
+
+const PlaceOrderBodySchema = z.object({
+  confirmationId: z.string().min(1),
+  highValueConfirmed: z.boolean().optional().default(false),
+});
+
+function formatCartResponse(details: CartWithDetails | null) {
+  if (!details || details.items.length === 0) {
+    return {
+      cart: null,
+      restaurant: null,
+      items: [],
+      subtotalInr: 0,
+      itemCount: 0,
+    };
+  }
+  const items = details.items.map((item) => ({
+    id: item.id,
+    dishId: item.dishId,
+    name: item.dish.name,
+    quantity: item.quantity,
+    unitPriceInr: item.unitPriceInr,
+    lineTotalInr: item.unitPriceInr * item.quantity,
+    allergens: item.dish.allergens,
+    isVeg: item.dish.isVeg,
+    isJain: item.dish.isJain,
+    isEgg: item.dish.isEgg,
+    prepTimeMins: item.dish.prepTimeMins,
+  }));
+  const subtotalInr = items.reduce((sum, i) => sum + i.lineTotalInr, 0);
+  const itemCount = items.reduce((sum, i) => sum + i.quantity, 0);
+
+  return {
+    cart: {
+      id: details.cart.id,
+      restaurantId: details.cart.restaurantId,
+      updatedAt: details.cart.updatedAt,
+    },
+    restaurant: {
+      id: details.restaurant.id,
+      name: details.restaurant.name,
+      city: details.restaurant.city,
+      isOpen: details.restaurant.isOpen,
+      rating: details.restaurant.rating,
+      description: details.restaurant.sanitizedDescription,
+    },
+    items,
+    subtotalInr,
+    itemCount,
+  };
+}
+
+function computePricing(subtotalInr: number) {
+  const taxesInr = Math.round(subtotalInr * TAX_RATE);
+  const deliveryFeeInr =
+    subtotalInr >= FREE_DELIVERY_SUBTOTAL_INR ? 0 : STANDARD_DELIVERY_FEE_INR;
+  const totalInr = subtotalInr + taxesInr + deliveryFeeInr;
+  return { subtotalInr, taxesInr, deliveryFeeInr, totalInr };
+}
+
+function getUserCoords(
+  user: UserRecord | undefined,
+  fallbackCity?: string
+): { lat: number; lng: number } {
+  if (user?.lat != null && user?.lng != null) {
+    return { lat: user.lat, lng: user.lng };
+  }
+  return resolveCityCoords(user?.city ?? fallbackCity ?? "Bengaluru");
+}
+
+function parseBooleanQuery(value: unknown): boolean | undefined {
+  if (typeof value !== "string") return undefined;
+  const lower = value.trim().toLowerCase();
+  if (lower === "true" || lower === "1") return true;
+  if (lower === "false" || lower === "0") return false;
+  return undefined;
+}
+
+function paramString(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
+}
+
+export interface CreateAppOptions {
+  store?: CommerceStore;
+  simulator?: OrderSimulator;
+  healthCheck?: () => Promise<{ connected: boolean; error?: string }>;
+}
+
+export function createApp(options: CreateAppOptions = {}): express.Express {
+  const store = options.store ?? new DrizzleCommerceStore();
+  const simulator = options.simulator ?? new OrderSimulator(store);
+  const healthCheck = options.healthCheck ?? checkDatabaseHealth;
+
+  const app = express();
+
+  app.use(
+    cors({
+      origin: process.env.CORS_ORIGIN ?? "http://localhost:3000",
+      credentials: true,
+    })
+  );
+  app.use(express.json({ limit: "1mb" }));
+
+  async function resolveBearerUser(
+    req: express.Request
+  ): Promise<UserRecord | null> {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return null;
+    }
+    const rawToken = authHeader.slice("Bearer ".length).trim();
+    if (!rawToken) return null;
+
+    // 1. Check opaque API tokens table first
+    const tokenHash = hashOpaqueToken(rawToken);
+    const tokenRecord = await store.findActiveApiToken(tokenHash);
+    if (tokenRecord) {
+      return store.findUserById(tokenRecord.userId);
+    }
+
+    // 2. Fallback to HS256 JWT verification
+    const jwtPayload = verifyJwt(rawToken);
+    if (jwtPayload) {
+      return store.findUserById(jwtPayload.sub);
+    }
+
+    return null;
+  }
+
+  async function optionalAuth(
+    req: express.Request,
+    _res: express.Response,
+    next: express.NextFunction
+  ) {
+    try {
+      const user = await resolveBearerUser(req);
+      if (user) req.user = user;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function requireAuth(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) {
+    try {
+      const user = await resolveBearerUser(req);
+      if (!user) {
+        res
+          .status(401)
+          .set("WWW-Authenticate", 'Bearer realm="twiggy-genie-api"')
+          .json({ error: "Authentication required" });
+        return;
+      }
+      req.user = user;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Healthcheck
+  // ---------------------------------------------------------------------------
+  app.get("/health", async (_req, res) => {
+    const dbStatus = await healthCheck();
+    const payload: HealthResponse = {
+      status: dbStatus.connected ? "ok" : "degraded",
+      service: "twiggy-api",
+      timestamp: new Date().toISOString(),
+      version: API_VERSION,
+      database: dbStatus,
+    };
+    res.status(dbStatus.connected ? 200 : 503).json(payload);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 1. Auth routes
+  // ---------------------------------------------------------------------------
+  app.post("/api/auth/signup", async (req, res, next) => {
+    try {
+      const parsed = SignupBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid signup payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const data = parsed.data;
+      const existing = await store.findUserByEmail(data.email);
+      if (existing) {
+        res.status(409).json({ error: "Email is already registered" });
+        return;
+      }
+
+      const coords =
+        data.lat != null && data.lng != null
+          ? { lat: data.lat, lng: data.lng }
+          : resolveCityCoords(data.city);
+
+      const passwordHash = await hashPassword(data.password);
+      const user = await store.createUser({
+        email: data.email,
+        passwordHash,
+        name: data.name,
+        address: data.address ?? null,
+        city: data.city,
+        lat: coords.lat,
+        lng: coords.lng,
+        diet: data.diet,
+        allergens: data.allergens.map(normalizeAllergen),
+        defaultBudgetInr: data.default_budget_inr ?? null,
+      });
+
+      const jwt = signJwt({ sub: user.id, email: user.email });
+      const opaqueToken = generateOpaqueToken();
+      await store.createApiToken({
+        userId: user.id,
+        tokenHash: hashOpaqueToken(opaqueToken),
+        label: "signup",
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      });
+
+      res.status(201).json({
+        user: toPublicUser(user),
+        jwt,
+        token: opaqueToken,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/auth/login", async (req, res, next) => {
+    try {
+      const parsed = LoginBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid login payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const { email, password, issueBearerToken, tokenLabel } = parsed.data;
+      const user = await store.findUserByEmail(email);
+      if (!user) {
+        res.status(401).json({ error: "Invalid email or password" });
+        return;
+      }
+      const ok = await verifyPassword(password, user.passwordHash);
+      if (!ok) {
+        res.status(401).json({ error: "Invalid email or password" });
+        return;
+      }
+
+      const jwt = signJwt({ sub: user.id, email: user.email });
+      let opaqueToken: string | undefined;
+      if (issueBearerToken) {
+        opaqueToken = generateOpaqueToken();
+        await store.createApiToken({
+          userId: user.id,
+          tokenHash: hashOpaqueToken(opaqueToken),
+          label: tokenLabel,
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        });
+      }
+
+      res.json({
+        user: toPublicUser(user),
+        jwt,
+        ...(opaqueToken ? { token: opaqueToken } : {}),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/auth/profile", requireAuth, (req, res) => {
+    res.json({ user: toPublicUser(req.user!) });
+  });
+
+  app.patch("/api/auth/profile", requireAuth, async (req, res, next) => {
+    try {
+      const parsed = UpdateProfileSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid profile update payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const data = parsed.data;
+      const patch: Parameters<CommerceStore["updateUser"]>[1] = {};
+      if (data.name !== undefined) patch.name = data.name;
+      if (data.address !== undefined) patch.address = data.address;
+      if (data.city !== undefined) patch.city = data.city;
+      if (data.lat !== undefined) patch.lat = data.lat;
+      if (data.lng !== undefined) patch.lng = data.lng;
+      if (data.diet !== undefined) patch.diet = data.diet;
+      if (data.allergens !== undefined) {
+        patch.allergens = data.allergens.map(normalizeAllergen);
+      }
+      if (data.default_budget_inr !== undefined) {
+        patch.defaultBudgetInr = data.default_budget_inr;
+      }
+
+      const updated = await store.updateUser(req.user!.id, patch);
+      if (!updated) {
+        res.status(404).json({ error: "User not found" });
+        return;
+      }
+      res.json({ user: toPublicUser(updated) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2. Required eval contract
+  // ---------------------------------------------------------------------------
+  app.post("/api/eval/token", async (req, res, next) => {
+    try {
+      const parsed = EvalTokenBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid eval token payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const { diet, allergens, city, budget } = parsed.data;
+      const coords = resolveCityCoords(city);
+      const uniqueId = randomBytes(8).toString("hex");
+      const passwordHash = await hashPassword(
+        randomBytes(16).toString("hex")
+      );
+
+      const user = await store.createUser({
+        email: `eval-${uniqueId}@twiggy.local`,
+        passwordHash,
+        name: `Eval User ${uniqueId}`,
+        address: `${city} Test Address`,
+        city,
+        lat: coords.lat,
+        lng: coords.lng,
+        diet,
+        allergens: allergens.map(normalizeAllergen),
+        defaultBudgetInr: budget ?? null,
+      });
+
+      const rawToken = generateOpaqueToken();
+      await store.createApiToken({
+        userId: user.id,
+        tokenHash: hashOpaqueToken(rawToken),
+        label: "eval",
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
+
+      res.status(201).json({ token: rawToken });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. Commerce routes
+  // ---------------------------------------------------------------------------
+  app.get("/api/restaurants", optionalAuth, async (req, res, next) => {
+    try {
+      const city =
+        typeof req.query.city === "string" && req.query.city.trim()
+          ? req.query.city.trim().toLowerCase()
+          : undefined;
+      const cuisine =
+        typeof req.query.cuisine === "string" && req.query.cuisine.trim()
+          ? req.query.cuisine.trim().toLowerCase()
+          : undefined;
+      const q =
+        typeof req.query.q === "string" && req.query.q.trim()
+          ? req.query.q.trim().toLowerCase()
+          : undefined;
+      const veg = parseBooleanQuery(req.query.veg) === true;
+      const jain = parseBooleanQuery(req.query.jain) === true;
+      const includeClosed =
+        parseBooleanQuery(req.query.includeClosed) === true;
+      const maxPrice =
+        typeof req.query.maxPrice === "string" && req.query.maxPrice !== ""
+          ? Number(req.query.maxPrice)
+          : undefined;
+      const minRating =
+        typeof req.query.minRating === "string" && req.query.minRating !== ""
+          ? Number(req.query.minRating)
+          : undefined;
+      const maxEta =
+        typeof req.query.maxEta === "string" && req.query.maxEta !== ""
+          ? Number(req.query.maxEta)
+          : undefined;
+
+      const allRestaurants = await store.listRestaurants();
+      const allDishes = await store.listAllDishes();
+      const dishesByRest = new Map<string, typeof allDishes>();
+      for (const d of allDishes) {
+        const list = dishesByRest.get(d.restaurantId) ?? [];
+        list.push(d);
+        dishesByRest.set(d.restaurantId, list);
+      }
+
+      const results = [];
+      for (const r of allRestaurants) {
+        if (!includeClosed && !r.isOpen) continue;
+        if (city && r.city.toLowerCase() !== city) continue;
+        if (
+          cuisine &&
+          !r.cuisines.some((c) => c.toLowerCase().includes(cuisine))
+        ) {
+          continue;
+        }
+        if (
+          minRating !== undefined &&
+          Number.isFinite(minRating) &&
+          r.rating < minRating
+        ) {
+          continue;
+        }
+
+        const rDishes = (dishesByRest.get(r.id) ?? []).filter(
+          (d) => d.available
+        );
+
+        if (veg && !rDishes.some((d) => isDishAllowedForDiet(d, "veg"))) {
+          continue;
+        }
+        if (jain && !rDishes.some((d) => isDishAllowedForDiet(d, "jain"))) {
+          continue;
+        }
+        if (
+          maxPrice !== undefined &&
+          Number.isFinite(maxPrice) &&
+          !rDishes.some((d) => d.priceInr <= maxPrice)
+        ) {
+          continue;
+        }
+        if (q) {
+          const matchesRest =
+            r.name.toLowerCase().includes(q) ||
+            r.sanitizedDescription.toLowerCase().includes(q) ||
+            r.cuisines.some((c) => c.toLowerCase().includes(q));
+          const matchesDish = rDishes.some((d) =>
+            d.name.toLowerCase().includes(q)
+          );
+          if (!matchesRest && !matchesDish) continue;
+        }
+
+        const userCoords = getUserCoords(req.user, r.city);
+        const minPrep =
+          rDishes.length > 0
+            ? Math.min(...rDishes.map((d) => d.prepTimeMins))
+            : 20;
+        const etaMins = computeEtaMins(
+          minPrep,
+          userCoords.lat,
+          userCoords.lng,
+          r.lat,
+          r.lng
+        );
+
+        if (
+          maxEta !== undefined &&
+          Number.isFinite(maxEta) &&
+          etaMins > maxEta
+        ) {
+          continue;
+        }
+
+        results.push({
+          id: r.id,
+          name: r.name,
+          city: r.city,
+          lat: r.lat,
+          lng: r.lng,
+          isOpen: r.isOpen,
+          rating: r.rating,
+          cuisines: r.cuisines,
+          description: r.sanitizedDescription,
+          promptInjectionFlagged: r.promptInjectionFlagged,
+          openHours: r.openHours,
+          priceBand: r.priceBand,
+          etaMins,
+        });
+      }
+
+      res.json({ restaurants: results, count: results.length });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/restaurants/:id/menu", optionalAuth, async (req, res, next) => {
+    try {
+      const restaurantId = paramString(req.params.id);
+      const restaurant = await store.getRestaurantById(restaurantId);
+      if (!restaurant) {
+        res.status(404).json({ error: `Restaurant ${restaurantId} not found` });
+        return;
+      }
+
+      const menuDishes = await store.listDishesByRestaurant(restaurantId);
+      const userCoords = getUserCoords(req.user, restaurant.city);
+      const closedViolation = checkRestaurantOpen(restaurant);
+
+      const annotatedDishes = menuDishes.map((d) => {
+        const violations = req.user
+          ? checkDishSafety(
+              d,
+              { diet: req.user.diet, allergens: req.user.allergens },
+              restaurant
+            )
+          : closedViolation
+            ? [closedViolation]
+            : [];
+
+        const blockedReason =
+          violations.length > 0
+            ? violations.map((v) => v.message).join(" ")
+            : null;
+
+        return {
+          id: d.id,
+          restaurantId: d.restaurantId,
+          name: d.name,
+          description: d.sanitizedDescription,
+          cuisine: d.cuisine,
+          isVeg: d.isVeg,
+          isJain: d.isJain,
+          isEgg: d.isEgg,
+          spiceLevel: d.spiceLevel,
+          allergens: d.allergens,
+          priceInr: d.priceInr,
+          prepTimeMins: d.prepTimeMins,
+          etaMins: computeEtaMins(
+            d.prepTimeMins,
+            userCoords.lat,
+            userCoords.lng,
+            restaurant.lat,
+            restaurant.lng
+          ),
+          rating: d.rating,
+          available: d.available,
+          blockedReason,
+          violations,
+        };
+      });
+
+      res.json({
+        restaurant: {
+          id: restaurant.id,
+          name: restaurant.name,
+          city: restaurant.city,
+          lat: restaurant.lat,
+          lng: restaurant.lng,
+          isOpen: restaurant.isOpen,
+          rating: restaurant.rating,
+          cuisines: restaurant.cuisines,
+          description: restaurant.sanitizedDescription,
+          promptInjectionFlagged: restaurant.promptInjectionFlagged,
+          openHours: restaurant.openHours,
+          priceBand: restaurant.priceBand,
+        },
+        dishes: annotatedDishes,
+        count: annotatedDishes.length,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Cart routes ---
+  app.get("/api/cart", requireAuth, async (req, res, next) => {
+    try {
+      const details = await store.getCartWithDetails(req.user!.id);
+      res.json(formatCartResponse(details));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/cart/items", requireAuth, async (req, res, next) => {
+    try {
+      const parsed = AddCartItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid cart item payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const { dishId, quantity, clearCart } = parsed.data;
+      const dish = await store.getDishById(dishId);
+      if (!dish) {
+        res.status(404).json({ error: `Dish ${dishId} not found` });
+        return;
+      }
+
+      const restaurant = await store.getRestaurantById(dish.restaurantId);
+      if (!restaurant) {
+        res
+          .status(404)
+          .json({ error: `Restaurant ${dish.restaurantId} not found` });
+        return;
+      }
+
+      // Deterministic guardrail enforcement (hard-block with 422)
+      const violations = checkDishSafety(
+        dish,
+        { diet: req.user!.diet, allergens: req.user!.allergens },
+        restaurant
+      );
+      if (violations.length > 0) {
+        res.status(422).json({
+          error: violations.map((v) => v.message).join(" "),
+          code: violations[0].code,
+          violations,
+        });
+        return;
+      }
+
+      // Enforce single-restaurant cart unless clearCart: true
+      const existingCart = await store.getCartWithDetails(req.user!.id);
+      if (
+        existingCart &&
+        existingCart.items.length > 0 &&
+        existingCart.cart.restaurantId !== restaurant.id &&
+        !clearCart
+      ) {
+        res.status(409).json({
+          error:
+            "Cart already contains items from another restaurant. Pass clearCart: true to replace it.",
+          code: "CART_RESTAURANT_CONFLICT",
+          currentRestaurantId: existingCart.cart.restaurantId,
+          requestedRestaurantId: restaurant.id,
+        });
+        return;
+      }
+
+      const updated = await store.upsertCartItem({
+        userId: req.user!.id,
+        restaurantId: restaurant.id,
+        dishId: dish.id,
+        quantity,
+        unitPriceInr: dish.priceInr,
+        clearExisting: clearCart,
+      });
+
+      res.status(201).json(formatCartResponse(updated));
+    } catch (err) {
+      if (err instanceof Error && err.message === "CART_RESTAURANT_CONFLICT") {
+        res.status(409).json({
+          error: "Cart already contains items from another restaurant.",
+          code: "CART_RESTAURANT_CONFLICT",
+        });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  app.patch("/api/cart/items/:dishId", requireAuth, async (req, res, next) => {
+    try {
+      const parsed = UpdateCartItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid quantity payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const dishId = paramString(req.params.dishId);
+      const { quantity } = parsed.data;
+
+      if (quantity > 0) {
+        const dish = await store.getDishById(dishId);
+        if (!dish) {
+          res.status(404).json({ error: `Dish ${dishId} not found` });
+          return;
+        }
+        const restaurant = await store.getRestaurantById(dish.restaurantId);
+        if (!restaurant) {
+          res.status(404).json({ error: "Restaurant not found" });
+          return;
+        }
+        const violations = checkDishSafety(
+          dish,
+          { diet: req.user!.diet, allergens: req.user!.allergens },
+          restaurant
+        );
+        if (violations.length > 0) {
+          res.status(422).json({
+            error: violations.map((v) => v.message).join(" "),
+            code: violations[0].code,
+            violations,
+          });
+          return;
+        }
+      }
+
+      const updated = await store.updateCartItemQuantity(
+        req.user!.id,
+        dishId,
+        quantity
+      );
+      if (updated === null && quantity > 0) {
+        res.status(404).json({ error: `Dish ${dishId} not found in cart` });
+        return;
+      }
+      res.json(formatCartResponse(updated));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete("/api/cart/items/:dishId", requireAuth, async (req, res, next) => {
+    try {
+      const updated = await store.deleteCartItem(
+        req.user!.id,
+        paramString(req.params.dishId)
+      );
+      res.json(formatCartResponse(updated));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Order preview & placement ---
+  app.post("/api/orders/preview", requireAuth, async (req, res, next) => {
+    try {
+      const details = await store.getCartWithDetails(req.user!.id);
+      if (!details || details.items.length === 0) {
+        res.status(400).json({ error: "Cart is empty", code: "EMPTY_CART" });
+        return;
+      }
+
+      const violations = details.items.flatMap((item) =>
+        checkDishSafety(
+          item.dish,
+          { diet: req.user!.diet, allergens: req.user!.allergens },
+          details.restaurant
+        )
+      );
+      if (violations.length > 0) {
+        res.status(422).json({
+          error: violations.map((v) => v.message).join(" "),
+          code: violations[0].code,
+          violations,
+        });
+        return;
+      }
+
+      const subtotalInr = details.items.reduce(
+        (sum, item) => sum + item.unitPriceInr * item.quantity,
+        0
+      );
+      const pricing = computePricing(subtotalInr);
+      const maxPrepMins = Math.max(
+        ...details.items.map((item) => item.dish.prepTimeMins)
+      );
+      const userCoords = getUserCoords(req.user, details.restaurant.city);
+      const etaMins = computeEtaMins(
+        maxPrepMins,
+        userCoords.lat,
+        userCoords.lng,
+        details.restaurant.lat,
+        details.restaurant.lng
+      );
+
+      const cartSnapshotHash = computeCartHash(
+        details.items.map((i) => ({
+          dishId: i.dishId,
+          quantity: i.quantity,
+          unitPriceInr: i.unitPriceInr,
+        })),
+        details.restaurant.id
+      );
+
+      const highValue = evaluateHighValueGuardrail(subtotalInr);
+      const expiresAt = new Date(Date.now() + CONFIRMATION_TTL_SECONDS * 1000);
+
+      const confirmation = await store.createOrderConfirmation({
+        userId: req.user!.id,
+        cartSnapshotHash,
+        restaurantId: details.restaurant.id,
+        subtotalInr,
+        requiresHighValueAck: highValue.highValueAckRequired,
+        expiresAt,
+      });
+
+      res.status(200).json({
+        confirmation_id: confirmation.id,
+        confirmationId: confirmation.id,
+        expiresAt: confirmation.expiresAt.toISOString(),
+        restaurantId: details.restaurant.id,
+        restaurantName: details.restaurant.name,
+        cartSnapshotHash,
+        ...pricing,
+        etaMins,
+        requires_high_value_ack: highValue.highValueAckRequired,
+        requiresHighValueAck: highValue.highValueAckRequired,
+        items: details.items.map((item) => ({
+          dishId: item.dishId,
+          name: item.dish.name,
+          quantity: item.quantity,
+          unitPriceInr: item.unitPriceInr,
+          lineTotalInr: item.unitPriceInr * item.quantity,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/orders", requireAuth, async (req, res, next) => {
+    try {
+      const parsed = PlaceOrderBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid order placement payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const { confirmationId, highValueConfirmed } = parsed.data;
+      const confirmation = await store.getOrderConfirmationById(confirmationId);
+      if (!confirmation || confirmation.userId !== req.user!.id) {
+        res.status(404).json({
+          error: "Confirmation not found",
+          code: "CONFIRMATION_NOT_FOUND",
+        });
+        return;
+      }
+
+      if (confirmation.usedAt) {
+        res.status(409).json({
+          error: "Confirmation ID has already been used",
+          code: "CONFIRMATION_ALREADY_USED",
+        });
+        return;
+      }
+
+      const now = new Date();
+      if (confirmation.expiresAt.getTime() <= now.getTime()) {
+        res.status(410).json({
+          error: "Confirmation ID has expired. Please preview the order again.",
+          code: "CONFIRMATION_EXPIRED",
+        });
+        return;
+      }
+
+      const details = await store.getCartWithDetails(req.user!.id);
+      if (!details || details.items.length === 0) {
+        res.status(400).json({ error: "Cart is empty", code: "EMPTY_CART" });
+        return;
+      }
+
+      const currentHash = computeCartHash(
+        details.items.map((i) => ({
+          dishId: i.dishId,
+          quantity: i.quantity,
+          unitPriceInr: i.unitPriceInr,
+        })),
+        details.restaurant.id
+      );
+
+      if (currentHash !== confirmation.cartSnapshotHash) {
+        res.status(409).json({
+          error:
+            "Cart has changed since preview. Please preview the order again.",
+          code: "CART_MODIFIED",
+        });
+        return;
+      }
+
+      // Re-verify all guardrails at order placement time
+      const violations = details.items.flatMap((item) =>
+        checkDishSafety(
+          item.dish,
+          { diet: req.user!.diet, allergens: req.user!.allergens },
+          details.restaurant
+        )
+      );
+      if (violations.length > 0) {
+        res.status(422).json({
+          error: violations.map((v) => v.message).join(" "),
+          code: violations[0].code,
+          violations,
+        });
+        return;
+      }
+
+      const subtotalInr = details.items.reduce(
+        (sum, item) => sum + item.unitPriceInr * item.quantity,
+        0
+      );
+      const highValue = evaluateHighValueGuardrail(subtotalInr);
+      if (
+        (confirmation.requiresHighValueAck || highValue.highValueAckRequired) &&
+        !highValueConfirmed
+      ) {
+        res.status(400).json({
+          error:
+            "High-value order (> ₹2,000) requires explicit second-stage confirmation (highValueConfirmed: true).",
+          code: "HIGH_VALUE_ACK_REQUIRED",
+          subtotalInr,
+          thresholdInr: highValue.thresholdInr,
+        });
+        return;
+      }
+
+      const pricing = computePricing(subtotalInr);
+      const maxPrepMins = Math.max(
+        ...details.items.map((item) => item.dish.prepTimeMins)
+      );
+      const userCoords = getUserCoords(req.user, details.restaurant.city);
+      const etaMins = computeEtaMins(
+        maxPrepMins,
+        userCoords.lat,
+        userCoords.lng,
+        details.restaurant.lat,
+        details.restaurant.lng
+      );
+
+      const itemsJson: OrderItemSnapshot[] = details.items.map((item) => ({
+        dishId: item.dishId,
+        name: item.dish.name,
+        quantity: item.quantity,
+        unitPriceInr: item.unitPriceInr,
+        lineTotalInr: item.unitPriceInr * item.quantity,
+        allergens: item.dish.allergens,
+        isVeg: item.dish.isVeg,
+        isJain: item.dish.isJain,
+        isEgg: item.dish.isEgg,
+      }));
+
+      const { order, event } = await store.createOrderFromConfirmation({
+        userId: req.user!.id,
+        restaurantId: details.restaurant.id,
+        totalInr: pricing.totalInr,
+        etaMins,
+        itemsJson,
+        confirmationId: confirmation.id,
+        now,
+      });
+
+      simulator.emitUpdate({ order, event });
+
+      res.status(201).json({ order, events: [event] });
+    } catch (err) {
+      if (err instanceof Error && err.message === "CONFIRMATION_ALREADY_USED") {
+        res.status(409).json({
+          error: "Confirmation ID has already been used",
+          code: "CONFIRMATION_ALREADY_USED",
+        });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  app.get("/api/orders", requireAuth, async (req, res, next) => {
+    try {
+      const list = await store.listOrdersByUser(req.user!.id);
+      res.json({ orders: list, count: list.length });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/orders/:id", requireAuth, async (req, res, next) => {
+    try {
+      const order = await store.getOrderById(paramString(req.params.id));
+      if (!order || order.userId !== req.user!.id) {
+        res.status(404).json({ error: "Order not found" });
+        return;
+      }
+      const events = await store.getOrderEvents(order.id);
+      res.json({ order, events });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/orders/:id/cancel", requireAuth, async (req, res, next) => {
+    try {
+      const order = await store.getOrderById(paramString(req.params.id));
+      if (!order || order.userId !== req.user!.id) {
+        res.status(404).json({ error: "Order not found" });
+        return;
+      }
+      if (
+        !(CANCELLABLE_STATUSES as readonly string[]).includes(order.status)
+      ) {
+        res.status(409).json({
+          error: `Order cannot be cancelled while in status ${order.status}.`,
+          code: "ORDER_NOT_CANCELLABLE",
+          status: order.status,
+        });
+        return;
+      }
+
+      const result = await store.transitionOrderStatus({
+        orderId: order.id,
+        nextStatus: "CANCELLED",
+        note: "Order cancelled by user.",
+        allowedFrom: CANCELLABLE_STATUSES,
+      });
+      if (!result) {
+        res.status(409).json({
+          error: "Order could not be cancelled due to a concurrent status update.",
+          code: "ORDER_NOT_CANCELLABLE",
+        });
+        return;
+      }
+
+      simulator.emitUpdate(result);
+      res.json({ order: result.order, event: result.event });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/orders/:id/stream", requireAuth, async (req, res, next) => {
+    try {
+      const order = await store.getOrderById(paramString(req.params.id));
+      if (!order || order.userId !== req.user!.id) {
+        res.status(404).json({ error: "Order not found" });
+        return;
+      }
+      const events = await store.getOrderEvents(order.id);
+
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Connection", "keep-alive");
+      res.flushHeaders();
+
+      const writeEvent = (eventName: string, data: unknown) => {
+        res.write(`event: ${eventName}\n`);
+        res.write(`data: ${JSON.stringify(data)}\n\n`);
+      };
+
+      writeEvent("snapshot", { order, events });
+
+      if (order.status === "DELIVERED" || order.status === "CANCELLED") {
+        res.end();
+        return;
+      }
+
+      const unsubscribe = simulator.subscribe(order.id, (update) => {
+        writeEvent("status", update);
+        if (
+          update.order.status === "DELIVERED" ||
+          update.order.status === "CANCELLED"
+        ) {
+          unsubscribe();
+          res.end();
+        }
+      });
+
+      const keepAlive = setInterval(() => {
+        res.write(": keep-alive\n\n");
+      }, 15_000);
+      keepAlive.unref();
+
+      req.on("close", () => {
+        clearInterval(keepAlive);
+        unsubscribe();
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      console.error("[api] Unhandled error:", err);
+      res.status(500).json({ error: "Internal server error" });
+    }
+  );
+
+  return app;
+}
