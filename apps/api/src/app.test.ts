@@ -195,6 +195,37 @@ function createTestFixture() {
 }
 
 describe("Twiggy Commerce API integration", () => {
+  it("allows only explicitly configured origins from a comma-separated CORS allowlist", async () => {
+    const originalCorsOrigin = process.env.CORS_ORIGIN;
+    const previewOrigin =
+      "https://twiggy-genie-6m6zhlydi-rajputanuj303-7599s-projects.vercel.app";
+    process.env.CORS_ORIGIN =
+      `https://twiggy-genie-murex-three.vercel.app, ${previewOrigin}`;
+    try {
+      const { app } = createTestFixture();
+      const allowed = await request(app)
+        .options("/api/eval/token")
+        .set("Origin", previewOrigin)
+        .set("Access-Control-Request-Method", "POST")
+        .set("Access-Control-Request-Headers", "authorization,content-type");
+      expect(allowed.status).toBe(204);
+      expect(allowed.headers["access-control-allow-origin"]).toBe(previewOrigin);
+      expect(allowed.headers["access-control-allow-credentials"]).toBe("true");
+
+      const denied = await request(app)
+        .options("/api/eval/token")
+        .set("Origin", "https://untrusted.example")
+        .set("Access-Control-Request-Method", "POST");
+      expect(denied.headers["access-control-allow-origin"]).toBeUndefined();
+    } finally {
+      if (originalCorsOrigin === undefined) {
+        delete process.env.CORS_ORIGIN;
+      } else {
+        process.env.CORS_ORIGIN = originalCorsOrigin;
+      }
+    }
+  });
+
   it("supports signup, login (JWT + opaque bearer), and profile GET/PATCH", async () => {
     const { app } = createTestFixture();
 

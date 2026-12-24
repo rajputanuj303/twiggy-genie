@@ -196,10 +196,18 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   const healthCheck = options.healthCheck ?? checkDatabaseHealth;
 
   const app = express();
+  const allowedOrigins = new Set(
+    (process.env.CORS_ORIGIN ?? "http://localhost:3000")
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
 
   app.use(
     cors({
-      origin: process.env.CORS_ORIGIN ?? "http://localhost:3000",
+      origin: (origin, callback) => {
+        callback(null, !origin || allowedOrigins.has(origin));
+      },
       credentials: true,
     })
   );

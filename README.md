@@ -130,3 +130,5 @@ See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for full details.
 | Web UI (`apps/web`) | `https://your-web-app.example.com` *(configure on deploy)* |
 | Commerce API (`apps/api`) | `https://your-api.example.com` *(configure on deploy)* |
 | MCP Server (`apps/mcp`) | `https://your-mcp.example.com/mcp` *(configure on deploy)* |
+
+Set the API's `CORS_ORIGIN` to a comma-separated list of exact allowed web origins, including the canonical frontend and any Vercel preview deployments that need API access. Restart or redeploy the API after changing this setting.
