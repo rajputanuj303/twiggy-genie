@@ -40,7 +40,7 @@ echo "$TOKEN"
 pnpm --filter @twiggy/mcp verify
 ```
 
-It checks that unauthenticated requests return `401`, mints a token via `POST /api/eval/token`, lists all 9 tools, and calls `search_restaurants`.
+It checks that unauthenticated requests return `401`, mints a token via `POST /api/eval/token`, verifies the exact 8 tools and their output schemas, and calls `search_restaurants` using the official MCP SDK client.
 
 ## 4. Connect MCP Clients
 
@@ -89,7 +89,7 @@ Using `mcp-remote` for Streamable HTTP with custom bearer headers:
 
 | Tool | Purpose |
 | --- | --- |
-| `search_restaurants` | Filter restaurants by city, cuisine, veg, jain, maxPrice, minRating, maxEta, q, includeClosed |
+| `search_restaurants` | Filter restaurants by city, cuisine, veg, jain, eggetarian, maxPrice, minRating, maxEta, q, includeClosed |
 | `get_menu` | Fetch sanitized restaurant menu with per-user `blockedReason` annotations |
 | `add_to_cart` | Add dish after re-running diet, allergen, and closed-restaurant guardrails |
 | `view_cart` | Inspect current user's cart and subtotal |

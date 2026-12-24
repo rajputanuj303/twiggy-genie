@@ -56,6 +56,12 @@ export class InMemoryCommerceStore implements CommerceStore {
   async createUser(
     input: Parameters<CommerceStore["createUser"]>[0]
   ): Promise<UserRecord> {
+    if (await this.findUserByEmail(input.email)) {
+      throw Object.assign(new Error("Email is already registered"), {
+        code: "23505",
+        constraint: "users_email_lower_unique_idx",
+      });
+    }
     const user: UserRecord = {
       id: randomUUID(),
       email: input.email.toLowerCase(),
@@ -305,14 +311,20 @@ export class InMemoryCommerceStore implements CommerceStore {
   }
 
   async getOrderConfirmationById(
-    id: string
+    id: string,
+    userId: string
   ): Promise<OrderConfirmationRecord | null> {
-    return this.confirmations.get(id) ?? null;
+    const confirmation = this.confirmations.get(id);
+    return confirmation?.userId === userId ? confirmation : null;
   }
 
-  async markConfirmationUsed(id: string, usedAt: Date): Promise<boolean> {
+  async markConfirmationUsed(
+    id: string,
+    userId: string,
+    usedAt: Date
+  ): Promise<boolean> {
     const rec = this.confirmations.get(id);
-    if (!rec || rec.usedAt) return false;
+    if (!rec || rec.userId !== userId || rec.usedAt) return false;
     this.confirmations.set(id, { ...rec, usedAt });
     return true;
   }
@@ -327,7 +339,10 @@ export class InMemoryCommerceStore implements CommerceStore {
     now: Date;
   }): Promise<{ order: OrderRecord; event: OrderEventRecord }> {
     const conf = this.confirmations.get(input.confirmationId);
-    if (!conf || conf.usedAt) {
+    if (!conf || conf.userId !== input.userId) {
+      throw new Error("CONFIRMATION_NOT_FOUND");
+    }
+    if (conf.usedAt) {
       throw new Error("CONFIRMATION_ALREADY_USED");
     }
     this.confirmations.set(input.confirmationId, { ...conf, usedAt: input.now });
@@ -363,11 +378,17 @@ export class InMemoryCommerceStore implements CommerceStore {
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }
 
-  async getOrderById(id: string): Promise<OrderRecord | null> {
-    return this.orders.get(id) ?? null;
+  async getOrderById(id: string, userId: string): Promise<OrderRecord | null> {
+    const order = this.orders.get(id);
+    return order?.userId === userId ? order : null;
   }
 
-  async getOrderEvents(orderId: string): Promise<OrderEventRecord[]> {
+  async getOrderEvents(
+    orderId: string,
+    userId: string
+  ): Promise<OrderEventRecord[]> {
+    const order = this.orders.get(orderId);
+    if (!order || order.userId !== userId) return [];
     return [...(this.orderEvents.get(orderId) ?? [])].sort(
       (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
     );
@@ -375,6 +396,7 @@ export class InMemoryCommerceStore implements CommerceStore {
 
   async transitionOrderStatus(input: {
     orderId: string;
+    userId?: string;
     nextStatus: OrderStatus;
     note: string;
     allowedFrom?: readonly OrderStatus[];
@@ -382,6 +404,7 @@ export class InMemoryCommerceStore implements CommerceStore {
   }): Promise<{ order: OrderRecord; event: OrderEventRecord } | null> {
     const existing = this.orders.get(input.orderId);
     if (!existing) return null;
+    if (input.userId && existing.userId !== input.userId) return null;
     if (
       input.allowedFrom &&
       input.allowedFrom.length > 0 &&

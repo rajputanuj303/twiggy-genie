@@ -110,6 +110,8 @@ export const ALLERGEN_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
     "peanuts",
     "groundnut",
     "groundnuts",
+    "ground_nut",
+    "ground_nuts",
     "moongphali",
     "singdana",
     "peanut_butter",

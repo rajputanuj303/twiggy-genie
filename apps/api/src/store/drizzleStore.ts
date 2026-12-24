@@ -46,6 +46,7 @@ const dishColumns = {
   name: dishes.name,
   description: dishes.sanitizedDescription,
   sanitizedDescription: dishes.sanitizedDescription,
+  promptInjectionFlagged: dishes.promptInjectionFlagged,
   cuisine: dishes.cuisine,
   isVeg: dishes.isVeg,
   isJain: dishes.isJain,
@@ -403,24 +404,38 @@ export class DrizzleCommerceStore implements CommerceStore {
   }
 
   async getOrderConfirmationById(
-    id: string
+    id: string,
+    userId: string
   ): Promise<OrderConfirmationRecord | null> {
     const db = getDb();
     const [row] = await db
       .select()
       .from(orderConfirmations)
-      .where(eq(orderConfirmations.id, id))
+      .where(
+        and(
+          eq(orderConfirmations.id, id),
+          eq(orderConfirmations.userId, userId)
+        )
+      )
       .limit(1);
     return row ?? null;
   }
 
-  async markConfirmationUsed(id: string, usedAt: Date): Promise<boolean> {
+  async markConfirmationUsed(
+    id: string,
+    userId: string,
+    usedAt: Date
+  ): Promise<boolean> {
     const db = getDb();
     const updated = await db
       .update(orderConfirmations)
       .set({ usedAt })
       .where(
-        and(eq(orderConfirmations.id, id), isNull(orderConfirmations.usedAt))
+        and(
+          eq(orderConfirmations.id, id),
+          eq(orderConfirmations.userId, userId),
+          isNull(orderConfirmations.usedAt)
+        )
       )
       .returning();
     return updated.length > 0;
@@ -443,11 +458,23 @@ export class DrizzleCommerceStore implements CommerceStore {
         .where(
           and(
             eq(orderConfirmations.id, input.confirmationId),
+            eq(orderConfirmations.userId, input.userId),
             isNull(orderConfirmations.usedAt)
           )
         )
         .returning();
       if (consumed.length === 0) {
+        const [confirmation] = await tx
+          .select({ usedAt: orderConfirmations.usedAt })
+          .from(orderConfirmations)
+          .where(
+            and(
+              eq(orderConfirmations.id, input.confirmationId),
+              eq(orderConfirmations.userId, input.userId)
+            )
+          )
+          .limit(1);
+        if (!confirmation) throw new Error("CONFIRMATION_NOT_FOUND");
         throw new Error("CONFIRMATION_ALREADY_USED");
       }
 
@@ -490,23 +517,38 @@ export class DrizzleCommerceStore implements CommerceStore {
       .orderBy(desc(orders.createdAt));
   }
 
-  async getOrderById(id: string): Promise<OrderRecord | null> {
+  async getOrderById(id: string, userId: string): Promise<OrderRecord | null> {
     const db = getDb();
-    const [row] = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
+    const [row] = await db
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, id), eq(orders.userId, userId)))
+      .limit(1);
     return row ?? null;
   }
 
-  async getOrderEvents(orderId: string): Promise<OrderEventRecord[]> {
+  async getOrderEvents(
+    orderId: string,
+    userId: string
+  ): Promise<OrderEventRecord[]> {
     const db = getDb();
     return db
-      .select()
+      .select({
+        id: orderEvents.id,
+        orderId: orderEvents.orderId,
+        status: orderEvents.status,
+        note: orderEvents.note,
+        createdAt: orderEvents.createdAt,
+      })
       .from(orderEvents)
-      .where(eq(orderEvents.orderId, orderId))
+      .innerJoin(orders, eq(orderEvents.orderId, orders.id))
+      .where(and(eq(orderEvents.orderId, orderId), eq(orders.userId, userId)))
       .orderBy(asc(orderEvents.createdAt));
   }
 
   async transitionOrderStatus(input: {
     orderId: string;
+    userId?: string;
     nextStatus: OrderStatus;
     note: string;
     allowedFrom?: readonly OrderStatus[];
@@ -516,6 +558,7 @@ export class DrizzleCommerceStore implements CommerceStore {
     const now = input.now ?? new Date();
     return db.transaction(async (tx) => {
       const conditions = [eq(orders.id, input.orderId)];
+      if (input.userId) conditions.push(eq(orders.userId, input.userId));
       if (input.allowedFrom && input.allowedFrom.length > 0) {
         conditions.push(inArray(orders.status, [...input.allowedFrom]));
       }

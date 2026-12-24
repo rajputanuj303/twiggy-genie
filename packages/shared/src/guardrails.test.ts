@@ -78,6 +78,7 @@ describe("allergen enforcement & synonyms", () => {
   it("normalizes common synonyms case-insensitively", () => {
     expect(normalizeAllergen("Peanuts")).toBe("peanut");
     expect(normalizeAllergen("GROUNDNUT")).toBe("peanut");
+    expect(normalizeAllergen("Ground Nut")).toBe("peanut");
     expect(normalizeAllergen("Moongphali")).toBe("peanut");
     expect(normalizeAllergen("Almond")).toBe("tree_nut");
     expect(normalizeAllergen("Cashews")).toBe("tree_nut");

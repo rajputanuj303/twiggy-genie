@@ -27,6 +27,31 @@ interface ChatMessage {
 
 const STORAGE_TOKEN_KEY = "twiggy_genie_token";
 
+function normalizeWebCart(data: Record<string, unknown>): WebCartState {
+  const restaurant = data.restaurant as
+    | (NonNullable<WebCartState["restaurant"]> & {
+        is_open?: boolean;
+        eta_mins?: number;
+      })
+    | null;
+  const items = (data.items ?? []) as WebCartState["items"];
+  return {
+    cart: (data.cart ?? null) as WebCartState["cart"],
+    restaurant: restaurant
+      ? {
+          ...restaurant,
+          isOpen: restaurant.isOpen ?? restaurant.is_open ?? false,
+          etaMins: restaurant.etaMins ?? restaurant.eta_mins,
+        }
+      : null,
+    items,
+    subtotalInr: Number(data.subtotal_inr ?? data.subtotalInr ?? 0),
+    itemCount: Number(
+      data.item_count ?? data.itemCount ?? items.reduce((sum, item) => sum + item.quantity, 0)
+    ),
+  };
+}
+
 export default function GeniePage() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<WebUserProfile | null>(null);
@@ -62,8 +87,13 @@ export default function GeniePage() {
           fetch(`${apiUrl}/api/auth/profile`, {
             headers: { Authorization: `Bearer ${bearer}` },
           }),
-          fetch(`${apiUrl}/api/cart`, {
-            headers: { Authorization: `Bearer ${bearer}` },
+          fetch("/api/chat", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${bearer}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ viewCart: true }),
           }),
           fetch(`${apiUrl}/api/orders`, {
             headers: { Authorization: `Bearer ${bearer}` },
@@ -82,7 +112,12 @@ export default function GeniePage() {
         setUser(profData.user);
 
         if (cartRes.ok) {
-          setCart(await cartRes.json());
+          const cartData = (await cartRes.json()) as Record<string, unknown>;
+          setCart(normalizeWebCart(cartData));
+          setPreview(
+            (cartData.pendingPreview ?? null) as WebPreviewState | null
+          );
+          setHighValueAcked(Boolean(cartData.highValueAcknowledged));
         }
 
         const restMap = new Map<string, string>();
@@ -164,6 +199,9 @@ export default function GeniePage() {
     setSending(true);
 
     try {
+      const activeOrderId = Object.values(activeOrders).sort(
+        (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+      )[0]?.id;
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: {
@@ -173,8 +211,7 @@ export default function GeniePage() {
         body: JSON.stringify({
           message: trimmed,
           history: messages.map((m) => ({ role: m.role, content: m.content })),
-          pendingPreview: preview,
-          highValueAcknowledged: highValueAcked,
+          ...(activeOrderId ? { activeOrderId } : {}),
         }),
       });
 
@@ -209,19 +246,7 @@ export default function GeniePage() {
             if (eventName === "tool_trace") {
               setTraces((prev) => [...prev, payload as unknown as ToolTraceEntry]);
             } else if (eventName === "cart") {
-              const items = (payload.items ?? []) as WebCartState["items"];
-              setCart({
-                cart: (payload.cart ?? null) as WebCartState["cart"],
-                restaurant: (payload.restaurant ??
-                  null) as WebCartState["restaurant"],
-                items,
-                subtotalInr: Number(
-                  payload.subtotal_inr ?? payload.subtotalInr ?? 0
-                ),
-                itemCount: Number(
-                  payload.item_count ?? payload.itemCount ?? items.length
-                ),
-              });
+              setCart(normalizeWebCart(payload));
             } else if (eventName === "preview") {
               setPreview((payload ?? null) as unknown as WebPreviewState | null);
             } else if (eventName === "order") {
@@ -274,31 +299,42 @@ export default function GeniePage() {
   }
 
   async function handleUpdateCartQty(dishId: string, qty: number) {
-    if (!token) return;
-    const res = await fetch(
-      `${apiUrl}/api/cart/items/${encodeURIComponent(dishId)}`,
-      {
-        method: qty <= 0 ? "DELETE" : "PATCH",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(qty > 0 ? { "Content-Type": "application/json" } : {}),
-        },
-        ...(qty > 0 ? { body: JSON.stringify({ quantity: qty }) } : {}),
-      }
-    );
-    if (res.ok) {
-      setCart(await res.json());
-      setPreview(null);
-      setHighValueAcked(false);
+    const item = cart?.items.find((cartItem) => cartItem.dishId === dishId);
+    if (!item) return;
+    if (qty <= 0) {
+      await sendMessage(`remove ${item.name} from my cart`);
+      return;
     }
+    await sendMessage(`set quantity of ${item.name} to ${qty}`);
   }
 
   async function handleCancelOrder(orderId: string) {
+    await sendMessage(`cancel order ${orderId}`);
+  }
+
+  async function handleCancelPreview() {
     if (!token) return;
-    await fetch(`${apiUrl}/api/orders/${encodeURIComponent(orderId)}/cancel`, {
+    const res = await fetch("/api/chat", {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ clearPreview: true }),
     });
+    if (!res.ok) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: "assistant",
+          content: "I couldn't cancel the pending preview. Please try again.",
+        },
+      ]);
+      return;
+    }
+    setPreview(null);
+    setHighValueAcked(false);
   }
 
   if (!bootstrapped) {
@@ -452,10 +488,7 @@ export default function GeniePage() {
                 onUpdateQty={handleUpdateCartQty}
                 onPreview={() => sendMessage("preview")}
                 onConfirmOrder={() => sendMessage("yes")}
-                onCancelPreview={() => {
-                  setPreview(null);
-                  setHighValueAcked(false);
-                }}
+                onCancelPreview={handleCancelPreview}
               />
 
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">

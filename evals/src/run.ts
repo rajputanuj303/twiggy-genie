@@ -66,7 +66,7 @@ async function main() {
   }
 
   console.log(
-    "\n[evals] Harness ready. Wire your agent endpoint (e.g. MCP / chat API) into evaluateIntent() in evals/src/evaluators.ts to score all 40 intents end-to-end."
+    "\n[evals] This command is a dataset preflight only. Run `pnpm --filter @twiggy/evals run:evals:local` to execute the measured Genie/MCP evaluation."
   );
 }
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runGenieTurn, type GenieTurnInput } from "../../web/src/lib/genieAgent.js";
 
 const ORDER_ID = "8d3e8d77-1838-4aab-8e7d-b5c632bf5c09";
@@ -19,6 +19,7 @@ const baseProfile: GenieTurnInput["profile"] = {
 function createHarness(options: {
   profile?: GenieTurnInput["profile"];
   history?: GenieTurnInput["history"];
+  activeOrderId?: string;
   pendingPreview?: GenieTurnInput["pendingPreview"];
   responses?: Record<
     string,
@@ -57,8 +58,7 @@ function createHarness(options: {
       message,
       history: options.history ?? [],
       profile: options.profile ?? baseProfile,
-      bearerToken: "test-token",
-      apiBaseUrl: "http://localhost:4000",
+      activeOrderId: options.activeOrderId,
       pendingPreview: options.pendingPreview ?? null,
       highValueAcknowledged: false,
       bridge: bridge as unknown as GenieTurnInput["bridge"],
@@ -70,26 +70,10 @@ function createHarness(options: {
   return { calls, onCart, onPreview, onOrder, run };
 }
 
-function mockOrders(orders: Array<{ id: string; status: string }>) {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ orders }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })
-    )
-  );
-}
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
-
 describe("Twiggy Genie intent routing regressions", () => {
   it("tracks the active order for a natural-language tracking query without cart mutations", async () => {
-    mockOrders([{ id: ORDER_ID, status: "PREPARING" }]);
     const harness = createHarness({
+      activeOrderId: ORDER_ID,
       responses: {
         track_order: {
           order: {
@@ -109,8 +93,8 @@ describe("Twiggy Genie intent routing regressions", () => {
   });
 
   it("routes cancel it to the latest order and explicitly reports a delivered order", async () => {
-    mockOrders([{ id: ORDER_ID, status: "DELIVERED" }]);
     const harness = createHarness({
+      activeOrderId: ORDER_ID,
       responses: {
         cancel_order: {
           __isError: true,
@@ -128,8 +112,8 @@ describe("Twiggy Genie intent routing regressions", () => {
   });
 
   it("reports a cancelled order as non-cancellable without entering food discovery", async () => {
-    mockOrders([{ id: ORDER_ID, status: "CANCELLED" }]);
     const harness = createHarness({
+      activeOrderId: ORDER_ID,
       responses: {
         cancel_order: {
           __isError: true,
@@ -246,15 +230,6 @@ describe("Twiggy Genie intent routing regressions", () => {
   });
 
   it("updates a quantity for the uniquely requested cart item and emits a refreshed snapshot", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ items: [] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        })
-      )
-    );
     const snapshot = {
       cart: { id: "cart-1", restaurantId: "R001" },
       restaurant: { id: "R001", name: "Dosa House", is_open: true },
@@ -265,12 +240,22 @@ describe("Twiggy Genie intent routing regressions", () => {
     const harness = createHarness({
       responses: {
         view_cart: snapshot,
+        add_to_cart: snapshot,
       },
     });
 
     const result = await harness.run("Make it two");
 
-    expect(harness.calls.map((call) => call.name)).toEqual(["view_cart", "view_cart"]);
+    expect(harness.calls.map((call) => call.name)).toEqual([
+      "view_cart",
+      "add_to_cart",
+      "view_cart",
+    ]);
+    expect(harness.calls[1].args).toMatchObject({
+      action: "set_quantity",
+      dishId: "D-MEDU",
+      quantity: 2,
+    });
     expect(harness.onCart).toHaveBeenCalledWith(
       expect.objectContaining({ subtotalInr: 572, itemCount: 2 })
     );
@@ -306,7 +291,7 @@ describe("Twiggy Genie intent routing regressions", () => {
             },
           ],
         },
-        replace_cart_item: {
+        add_to_cart: {
           ...snapshot,
           items: [{ dishId: "IDLI", name: "Plain Idli", quantity: 1 }],
           subtotal_inr: 180,
@@ -316,8 +301,13 @@ describe("Twiggy Genie intent routing regressions", () => {
 
     await harness.run("Swap the paneer for something less spicy");
 
-    expect(harness.calls.find((call) => call.name === "replace_cart_item")).toMatchObject({
-      args: { dishId: "PANEER", replacementDishId: "IDLI", quantity: 1 },
+    expect(harness.calls.find((call) => call.name === "add_to_cart")).toMatchObject({
+      args: {
+        action: "replace",
+        dishId: "PANEER",
+        replacementDishId: "IDLI",
+        quantity: 1,
+      },
     });
     expect(harness.onCart).toHaveBeenCalledWith(
       expect.objectContaining({ subtotalInr: 180 })

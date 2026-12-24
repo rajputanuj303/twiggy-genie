@@ -8,7 +8,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "run:evals": "tsx run_evals.ts",
     "run:evals:local": "tsx run_evals.ts --local",
-    "test": "node -e \"console.log('evals: run pnpm evals:run to execute harness')\""
+    "test": "tsx --test src/evaluators.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

@@ -53,6 +53,7 @@ export interface DishRecord {
   name: string;
   description: string | null;
   sanitizedDescription: string | null;
+  promptInjectionFlagged?: boolean;
   cuisine: string;
   isVeg: boolean;
   isJain: boolean;
@@ -202,9 +203,14 @@ export interface CommerceStore {
     expiresAt: Date;
   }): Promise<OrderConfirmationRecord>;
   getOrderConfirmationById(
-    id: string
+    id: string,
+    userId: string
   ): Promise<OrderConfirmationRecord | null>;
-  markConfirmationUsed(id: string, usedAt: Date): Promise<boolean>;
+  markConfirmationUsed(
+    id: string,
+    userId: string,
+    usedAt: Date
+  ): Promise<boolean>;
 
   // Orders
   createOrderFromConfirmation(input: {
@@ -217,10 +223,11 @@ export interface CommerceStore {
     now: Date;
   }): Promise<{ order: OrderRecord; event: OrderEventRecord }>;
   listOrdersByUser(userId: string): Promise<OrderRecord[]>;
-  getOrderById(id: string): Promise<OrderRecord | null>;
-  getOrderEvents(orderId: string): Promise<OrderEventRecord[]>;
+  getOrderById(id: string, userId: string): Promise<OrderRecord | null>;
+  getOrderEvents(orderId: string, userId: string): Promise<OrderEventRecord[]>;
   transitionOrderStatus(input: {
     orderId: string;
+    userId?: string;
     nextStatus: OrderStatus;
     note: string;
     allowedFrom?: readonly OrderStatus[];

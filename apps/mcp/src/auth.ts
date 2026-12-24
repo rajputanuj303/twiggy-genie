@@ -1,18 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
-import type { Diet } from "@twiggy/shared";
+import { UserProfileSchema, type UserProfile } from "@twiggy/shared";
 
-export interface AuthenticatedUserProfile {
-  id: string;
-  email: string;
-  name: string;
-  address: string | null;
-  city: string;
-  lat: number | null;
-  lng: number | null;
-  diet: Diet;
-  allergens: string[];
-  defaultBudgetInr: number | null;
-}
+export type AuthenticatedUserProfile = UserProfile;
 
 export interface AuthenticatedMcpContext {
   token: string;
@@ -51,9 +40,9 @@ export function createApiTokenVerifier(
         },
       });
       if (!res.ok) return null;
-      const body = (await res.json()) as { user?: AuthenticatedUserProfile };
-      if (!body.user || typeof body.user.id !== "string") return null;
-      return body.user;
+      const body = (await res.json()) as { user?: unknown };
+      const profile = UserProfileSchema.safeParse(body.user);
+      return profile.success ? profile.data : null;
     } catch (err) {
       console.error("[mcp-auth] Token verification error:", err);
       return null;
@@ -89,7 +78,13 @@ export function createBearerAuthMiddleware(verifyToken: TokenVerifier) {
       return;
     }
 
-    const profile = await verifyToken(token);
+    let profile: AuthenticatedUserProfile | null;
+    try {
+      profile = await verifyToken(token);
+    } catch (err) {
+      next(err);
+      return;
+    }
     if (!profile) {
       res
         .status(401)

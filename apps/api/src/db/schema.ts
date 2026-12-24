@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   doublePrecision,
@@ -30,22 +31,28 @@ export const orderStatusEnum = pgEnum("order_status", [
   "CANCELLED",
 ]);
 
-export const users = pgTable("users", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  email: text("email").notNull().unique(),
-  passwordHash: text("password_hash").notNull(),
-  name: text("name").notNull(),
-  address: text("address"),
-  city: text("city").notNull(),
-  lat: doublePrecision("lat"),
-  lng: doublePrecision("lng"),
-  diet: dietEnum("diet").notNull().default("veg"),
-  allergens: jsonb("allergens").$type<string[]>().notNull().default([]),
-  defaultBudgetInr: integer("default_budget_inr"),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    email: text("email").notNull().unique(),
+    passwordHash: text("password_hash").notNull(),
+    name: text("name").notNull(),
+    address: text("address"),
+    city: text("city").notNull(),
+    lat: doublePrecision("lat"),
+    lng: doublePrecision("lng"),
+    diet: dietEnum("diet").notNull().default("veg"),
+    allergens: jsonb("allergens").$type<string[]>().notNull().default([]),
+    defaultBudgetInr: integer("default_budget_inr"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("users_email_lower_unique_idx").on(sql`lower(${table.email})`),
+  ]
+);
 
 export const apiTokens = pgTable(
   "api_tokens",

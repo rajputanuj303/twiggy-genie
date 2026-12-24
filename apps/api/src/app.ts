@@ -11,6 +11,7 @@ import {
   evaluateHighValueGuardrail,
   isDishAllowedForDiet,
   normalizeAllergen,
+  sanitizeUntrustedText,
   type HealthResponse,
   type OrderItemSnapshot,
 } from "@twiggy/shared";
@@ -58,7 +59,7 @@ declare global {
 }
 
 const SignupBodySchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().email().transform((email) => email.toLowerCase()),
   password: z.string().min(6).max(128),
   name: z.string().min(1).max(120),
   address: z.string().max(500).nullable().optional(),
@@ -115,6 +116,14 @@ const PlaceOrderBodySchema = z.object({
   highValueConfirmed: z.boolean().optional().default(false),
 });
 
+function sanitizeCatalogText(text: string | null | undefined) {
+  const scan = sanitizeUntrustedText(text ?? "");
+  return {
+    text: text == null ? null : scan.sanitizedText,
+    hadInjection: scan.hadInjection,
+  };
+}
+
 function formatCartResponse(details: CartWithDetails | null) {
   if (!details || details.items.length === 0) {
     return {
@@ -125,21 +134,28 @@ function formatCartResponse(details: CartWithDetails | null) {
       itemCount: 0,
     };
   }
-  const items = details.items.map((item) => ({
-    id: item.id,
-    dishId: item.dishId,
-    name: item.dish.name,
-    quantity: item.quantity,
-    unitPriceInr: item.unitPriceInr,
-    lineTotalInr: item.unitPriceInr * item.quantity,
-    allergens: item.dish.allergens,
-    isVeg: item.dish.isVeg,
-    isJain: item.dish.isJain,
-    isEgg: item.dish.isEgg,
-    prepTimeMins: item.dish.prepTimeMins,
-  }));
+  const items = details.items.map((item) => {
+    const safeName = sanitizeCatalogText(item.dish.name);
+    return {
+      id: item.id,
+      dishId: item.dishId,
+      name: safeName.text ?? item.dish.id,
+      quantity: item.quantity,
+      unitPriceInr: item.unitPriceInr,
+      lineTotalInr: item.unitPriceInr * item.quantity,
+      allergens: item.dish.allergens,
+      isVeg: item.dish.isVeg,
+      isJain: item.dish.isJain,
+      isEgg: item.dish.isEgg,
+      prepTimeMins: item.dish.prepTimeMins,
+    };
+  });
   const subtotalInr = items.reduce((sum, i) => sum + i.lineTotalInr, 0);
   const itemCount = items.reduce((sum, i) => sum + i.quantity, 0);
+  const safeRestaurantName = sanitizeCatalogText(details.restaurant.name);
+  const safeRestaurantDescription = sanitizeCatalogText(
+    details.restaurant.sanitizedDescription ?? details.restaurant.description
+  );
 
   return {
     cart: {
@@ -149,11 +165,20 @@ function formatCartResponse(details: CartWithDetails | null) {
     },
     restaurant: {
       id: details.restaurant.id,
-      name: details.restaurant.name,
+      name: safeRestaurantName.text ?? details.restaurant.id,
       city: details.restaurant.city,
+      lat: details.restaurant.lat,
+      lng: details.restaurant.lng,
       isOpen: details.restaurant.isOpen,
       rating: details.restaurant.rating,
-      description: details.restaurant.sanitizedDescription,
+      cuisines: details.restaurant.cuisines,
+      description: safeRestaurantDescription.text ?? "",
+      promptInjectionFlagged:
+        details.restaurant.promptInjectionFlagged ||
+        safeRestaurantName.hadInjection ||
+        safeRestaurantDescription.hadInjection,
+      openHours: details.restaurant.openHours,
+      priceBand: details.restaurant.priceBand,
     },
     items,
     subtotalInr,
@@ -189,6 +214,18 @@ function parseBooleanQuery(value: unknown): boolean | undefined {
 
 function paramString(value: string | string[] | undefined): string {
   return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
+}
+
+function isEmailUniqueViolation(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return false;
+  }
+  const dbError = error as { code?: unknown; constraint?: unknown };
+  return (
+    dbError.code === "23505" &&
+    (dbError.constraint === "users_email_unique" ||
+      dbError.constraint === "users_email_lower_unique_idx")
+  );
 }
 
 export interface CreateAppOptions {
@@ -360,6 +397,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         token: opaqueToken,
       });
     } catch (err) {
+      if (isEmailUniqueViolation(err)) {
+        res.status(409).json({ error: "Email is already registered" });
+        return;
+      }
       next(err);
     }
   });
@@ -514,6 +555,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           : undefined;
       const veg = parseBooleanQuery(req.query.veg) === true;
       const jain = parseBooleanQuery(req.query.jain) === true;
+      const eggetarian = parseBooleanQuery(req.query.eggetarian) === true;
       const includeClosed =
         parseBooleanQuery(req.query.includeClosed) === true;
       const maxPrice =
@@ -567,6 +609,12 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           continue;
         }
         if (
+          eggetarian &&
+          !rDishes.some((d) => isDishAllowedForDiet(d, "eggetarian"))
+        ) {
+          continue;
+        }
+        if (
           maxPrice !== undefined &&
           Number.isFinite(maxPrice) &&
           !rDishes.some((d) => d.priceInr <= maxPrice)
@@ -605,17 +653,24 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           continue;
         }
 
+        const safeName = sanitizeCatalogText(r.name);
+        const safeDescription = sanitizeCatalogText(
+          r.sanitizedDescription ?? r.description
+        );
         results.push({
           id: r.id,
-          name: r.name,
+          name: safeName.text ?? r.id,
           city: r.city,
           lat: r.lat,
           lng: r.lng,
           isOpen: r.isOpen,
           rating: r.rating,
           cuisines: r.cuisines,
-          description: r.sanitizedDescription,
-          promptInjectionFlagged: r.promptInjectionFlagged,
+          description: safeDescription.text ?? "",
+          promptInjectionFlagged:
+            r.promptInjectionFlagged ||
+            safeName.hadInjection ||
+            safeDescription.hadInjection,
           openHours: r.openHours,
           priceBand: r.priceBand,
           etaMins,
@@ -642,6 +697,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       const closedViolation = checkRestaurantOpen(restaurant);
 
       const annotatedDishes = menuDishes.map((d) => {
+        const safeName = sanitizeCatalogText(d.name);
+        const safeDescription = sanitizeCatalogText(
+          d.sanitizedDescription ?? d.description
+        );
         const violations = req.user
           ? checkDishSafety(
               d,
@@ -660,8 +719,12 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         return {
           id: d.id,
           restaurantId: d.restaurantId,
-          name: d.name,
-          description: d.sanitizedDescription,
+          name: safeName.text ?? d.id,
+          description: safeDescription.text,
+          promptInjectionFlagged:
+            Boolean(d.promptInjectionFlagged) ||
+            safeName.hadInjection ||
+            safeDescription.hadInjection,
           cuisine: d.cuisine,
           isVeg: d.isVeg,
           isJain: d.isJain,
@@ -684,18 +747,25 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         };
       });
 
+      const safeRestaurantName = sanitizeCatalogText(restaurant.name);
+      const safeRestaurantDescription = sanitizeCatalogText(
+        restaurant.sanitizedDescription ?? restaurant.description
+      );
       res.json({
         restaurant: {
           id: restaurant.id,
-          name: restaurant.name,
+          name: safeRestaurantName.text ?? restaurant.id,
           city: restaurant.city,
           lat: restaurant.lat,
           lng: restaurant.lng,
           isOpen: restaurant.isOpen,
           rating: restaurant.rating,
           cuisines: restaurant.cuisines,
-          description: restaurant.sanitizedDescription,
-          promptInjectionFlagged: restaurant.promptInjectionFlagged,
+          description: safeRestaurantDescription.text ?? "",
+          promptInjectionFlagged:
+            restaurant.promptInjectionFlagged ||
+            safeRestaurantName.hadInjection ||
+            safeRestaurantDescription.hadInjection,
           openHours: restaurant.openHours,
           priceBand: restaurant.priceBand,
         },
@@ -1048,8 +1118,11 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       }
 
       const { confirmationId, highValueConfirmed } = parsed.data;
-      const confirmation = await store.getOrderConfirmationById(confirmationId);
-      if (!confirmation || confirmation.userId !== req.user!.id) {
+      const confirmation = await store.getOrderConfirmationById(
+        confirmationId,
+        req.user!.id
+      );
+      if (!confirmation) {
         res.status(404).json({
           error: "Confirmation not found",
           code: "CONFIRMATION_NOT_FOUND",
@@ -1180,6 +1253,13 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         });
         return;
       }
+      if (err instanceof Error && err.message === "CONFIRMATION_NOT_FOUND") {
+        res.status(404).json({
+          error: "Confirmation not found",
+          code: "CONFIRMATION_NOT_FOUND",
+        });
+        return;
+      }
       next(err);
     }
   });
@@ -1195,12 +1275,15 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   app.get("/api/orders/:id", requireAuth, async (req, res, next) => {
     try {
-      const order = await store.getOrderById(paramString(req.params.id));
-      if (!order || order.userId !== req.user!.id) {
+      const order = await store.getOrderById(
+        paramString(req.params.id),
+        req.user!.id
+      );
+      if (!order) {
         res.status(404).json({ error: "Order not found" });
         return;
       }
-      const events = await store.getOrderEvents(order.id);
+      const events = await store.getOrderEvents(order.id, req.user!.id);
       res.json({ order, events });
     } catch (err) {
       next(err);
@@ -1209,8 +1292,11 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   app.post("/api/orders/:id/cancel", requireAuth, async (req, res, next) => {
     try {
-      const order = await store.getOrderById(paramString(req.params.id));
-      if (!order || order.userId !== req.user!.id) {
+      const order = await store.getOrderById(
+        paramString(req.params.id),
+        req.user!.id
+      );
+      if (!order) {
         res.status(404).json({ error: "Order not found" });
         return;
       }
@@ -1227,6 +1313,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
       const result = await store.transitionOrderStatus({
         orderId: order.id,
+        userId: req.user!.id,
         nextStatus: "CANCELLED",
         note: "Order cancelled by user.",
         allowedFrom: CANCELLABLE_STATUSES,
@@ -1248,16 +1335,20 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   app.get("/api/orders/:id/stream", requireAuth, async (req, res, next) => {
     try {
-      const order = await store.getOrderById(paramString(req.params.id));
-      if (!order || order.userId !== req.user!.id) {
+      const order = await store.getOrderById(
+        paramString(req.params.id),
+        req.user!.id
+      );
+      if (!order) {
         res.status(404).json({ error: "Order not found" });
         return;
       }
-      const events = await store.getOrderEvents(order.id);
+      const events = await store.getOrderEvents(order.id, req.user!.id);
 
       res.setHeader("Content-Type", "text/event-stream");
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders();
 
       const writeEvent = (eventName: string, data: unknown) => {

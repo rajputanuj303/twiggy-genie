@@ -8,7 +8,10 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const ChatRequestSchema = z.object({
-  message: z.string().min(1).max(2000),
+  message: z.string().min(1).max(2000).optional(),
+  viewCart: z.boolean().optional().default(false),
+  clearPreview: z.boolean().optional().default(false),
+  activeOrderId: z.string().uuid().optional(),
   history: z
     .array(
       z.object({
@@ -17,9 +20,25 @@ const ChatRequestSchema = z.object({
       })
     )
     .default([]),
-  pendingPreview: z.any().nullable().optional(),
-  highValueAcknowledged: z.boolean().optional().default(false),
-});
+}).strict();
+
+interface PendingCheckout {
+  preview: WebPreviewState;
+  highValueAcknowledged: boolean;
+}
+
+const pendingCheckouts = new Map<string, PendingCheckout>();
+
+function getPendingCheckout(userId: string): PendingCheckout | null {
+  const pending = pendingCheckouts.get(userId);
+  if (!pending) return null;
+  const expiresAt = Date.parse(pending.preview.expires_at);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    pendingCheckouts.delete(userId);
+    return null;
+  }
+  return pending;
+}
 
 export async function POST(req: NextRequest) {
   const authHeader = req.headers.get("authorization");
@@ -62,6 +81,40 @@ export async function POST(req: NextRequest) {
     user: WebUserProfile;
   };
 
+  if (parsed.data.clearPreview) {
+    pendingCheckouts.delete(profile.id);
+    return Response.json({ cleared: true });
+  }
+
+  if (parsed.data.viewCart) {
+    const bridge = new McpToolBridge(bearerToken);
+    try {
+      const result = await bridge.callTool("view_cart", {});
+      if (result.isError) {
+        return Response.json(
+          { error: "Unable to load cart through MCP", details: result.data },
+          { status: 502 }
+        );
+      }
+      const pending = getPendingCheckout(profile.id);
+      return Response.json({
+        ...result.data,
+        pendingPreview: pending?.preview ?? null,
+        highValueAcknowledged: pending?.highValueAcknowledged ?? false,
+      });
+    } finally {
+      await bridge.close();
+    }
+  }
+  const message = parsed.data.message;
+  if (!message) {
+    return Response.json(
+      { error: "A message is required for a chat turn" },
+      { status: 400 }
+    );
+  }
+  const pending = getPendingCheckout(profile.id);
+
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
@@ -74,25 +127,42 @@ export async function POST(req: NextRequest) {
       const bridge = new McpToolBridge(bearerToken);
       try {
         const result = await runGenieTurn({
-          message: parsed.data.message,
+          message,
           history: parsed.data.history,
           profile,
-          bearerToken,
-          apiBaseUrl,
-          pendingPreview: (parsed.data.pendingPreview ??
-            null) as WebPreviewState | null,
-          highValueAcknowledged: parsed.data.highValueAcknowledged,
+          activeOrderId: parsed.data.activeOrderId,
+          pendingPreview: pending?.preview ?? null,
+          highValueAcknowledged: pending?.highValueAcknowledged ?? false,
           bridge,
           onTrace: (trace) => send("tool_trace", trace),
           onCart: (cart) => send("cart", cart),
-          onPreview: (preview) => send("preview", preview),
+          onPreview: (preview) => {
+            if (preview) {
+              pendingCheckouts.set(profile.id, {
+                preview,
+                highValueAcknowledged: false,
+              });
+            } else {
+              pendingCheckouts.delete(profile.id);
+            }
+            send("preview", preview);
+          },
           onOrder: (order) => send("order", order),
         });
+        if (result.pendingPreview) {
+          pendingCheckouts.set(profile.id, {
+            preview: result.pendingPreview,
+            highValueAcknowledged: result.highValueAcknowledged,
+          });
+        } else {
+          pendingCheckouts.delete(profile.id);
+        }
 
         // Stream assistant reply smoothly in small word chunks
         const tokens = result.reply.match(/\S+\s*/g) ?? [result.reply];
         for (const chunk of tokens) {
           send("token", { text: chunk });
+          await new Promise((resolve) => setTimeout(resolve, 8));
         }
 
         send("done", {
@@ -121,6 +191,7 @@ export async function POST(req: NextRequest) {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     },
   });
 }

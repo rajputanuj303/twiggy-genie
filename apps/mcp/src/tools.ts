@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { checkDishSafety } from "@twiggy/shared";
+import { DIETS, ORDER_STATUSES, checkDishSafety } from "@twiggy/shared";
 import type { AuthenticatedMcpContext } from "./auth.js";
 import {
   CommerceApiError,
@@ -12,6 +12,9 @@ import {
 const MCP_VERSION = "0.1.0";
 
 function okResult(payload: unknown) {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new Error("MCP tool output must be an object");
+  }
   return {
     content: [
       {
@@ -19,6 +22,7 @@ function okResult(payload: unknown) {
         text: JSON.stringify(payload, null, 2),
       },
     ],
+    structuredContent: payload as Record<string, unknown>,
   };
 }
 
@@ -101,6 +105,7 @@ interface RawApiDish {
   etaMins?: number;
   rating: number;
   available: boolean;
+  promptInjectionFlagged?: boolean;
   blockedReason?: string | null;
   violations?: unknown[];
 }
@@ -145,7 +150,10 @@ function sanitizeDish(d: RawApiDish) {
     ...(d.etaMins !== undefined ? { eta_mins: d.etaMins } : {}),
     rating: d.rating,
     available: d.available,
-    prompt_injection_detected: safeName.hadInjection || safeDesc.hadInjection,
+    prompt_injection_detected:
+      Boolean(d.promptInjectionFlagged) ||
+      safeName.hadInjection ||
+      safeDesc.hadInjection,
     blockedReason: d.blockedReason ?? null,
     violations: d.violations ?? [],
   };
@@ -158,9 +166,10 @@ export const SearchRestaurantsSchema = z
     cuisine: z.string().min(1).optional(),
     veg: z.boolean().optional(),
     jain: z.boolean().optional(),
-    maxPrice: z.number().positive().optional(),
+    eggetarian: z.boolean().optional(),
+    maxPrice: z.number().nonnegative().optional(),
     minRating: z.number().min(0).max(5).optional(),
-    maxEta: z.number().positive().optional(),
+    maxEta: z.number().nonnegative().optional(),
     q: z.string().min(1).optional(),
     includeClosed: z.boolean().optional().default(false),
   })
@@ -172,25 +181,171 @@ export const GetMenuSchema = z
   })
   .strict();
 
+const SanitizedRestaurantSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    city: z.string(),
+    lat: z.number(),
+    lng: z.number(),
+    is_open: z.boolean(),
+    rating: z.number(),
+    cuisines: z.array(z.string()),
+    description: z.string(),
+    prompt_injection_detected: z.boolean(),
+    open_hours: z.string().nullable(),
+    price_band: z.number().nullable(),
+    eta_mins: z.number().optional(),
+  })
+  .strict();
+
+const SanitizedDishSchema = z
+  .object({
+    id: z.string(),
+    restaurant_id: z.string(),
+    name: z.string(),
+    description: z.string().nullable(),
+    cuisine: z.string(),
+    is_veg: z.boolean(),
+    is_jain: z.boolean(),
+    is_egg: z.boolean(),
+    spice_level: z.number(),
+    allergens: z.array(z.string()),
+    price_inr: z.number(),
+    prep_time_mins: z.number(),
+    eta_mins: z.number(),
+    rating: z.number(),
+    available: z.boolean(),
+    prompt_injection_detected: z.boolean(),
+    blockedReason: z.string().nullable(),
+    violations: z.array(
+      z
+        .object({
+          code: z.enum([
+            "DIET_VIOLATION",
+            "ALLERGEN_CONFLICT",
+            "RESTAURANT_CLOSED",
+            "DISH_UNAVAILABLE",
+            "HIGH_VALUE_ACK_REQUIRED",
+            "PROMPT_INJECTION_DETECTED",
+          ]),
+          message: z.string(),
+          dishId: z.string().optional(),
+          dishName: z.string().optional(),
+          restaurantId: z.string().optional(),
+          diet: z.enum(DIETS).optional(),
+          allergen: z.string().optional(),
+          matchedTerm: z.string().optional(),
+          source: z
+            .enum(["allergen_tag", "dish_text", "dietary_flag"])
+            .optional(),
+          subtotalInr: z.number().optional(),
+          thresholdInr: z.number().optional(),
+        })
+        .strict()
+    ),
+  })
+  .strict();
+
+const CartItemOutputSchema = z
+  .object({
+    id: z.string(),
+    dishId: z.string(),
+    name: z.string(),
+    quantity: z.number(),
+    unitPriceInr: z.number(),
+    lineTotalInr: z.number(),
+    allergens: z.array(z.string()),
+    isVeg: z.boolean(),
+    isJain: z.boolean(),
+    isEgg: z.boolean(),
+    prepTimeMins: z.number(),
+  })
+  .strict();
+
+const CartOutputSchema = z
+  .object({
+    untrusted_data_notice: z.string(),
+    cart: z
+      .object({
+        id: z.string(),
+        restaurantId: z.string(),
+        updatedAt: z.string(),
+      })
+      .strict()
+      .nullable(),
+    restaurant: SanitizedRestaurantSchema.nullable(),
+    items: z.array(CartItemOutputSchema),
+    subtotal_inr: z.number(),
+    item_count: z.number(),
+  })
+  .strict();
+
+export const SearchRestaurantsOutputSchema = z
+  .object({
+    untrusted_data_notice: z.string(),
+    count: z.number(),
+    restaurants: z.array(
+      SanitizedRestaurantSchema.extend({ eta_mins: z.number() }).strict()
+    ),
+  })
+  .strict();
+
+export const GetMenuOutputSchema = z
+  .object({
+    untrusted_data_notice: z.string(),
+    restaurant: SanitizedRestaurantSchema,
+    count: z.number(),
+    dishes: z.array(SanitizedDishSchema),
+  })
+  .strict();
+
 export const AddToCartSchema = z
   .object({
-    restaurantId: z.string().min(1),
-    dishId: z.string().min(1),
-    quantity: z.number().int().min(1).max(50).default(1),
+    action: z
+      .enum(["add", "set_quantity", "remove", "replace"])
+      .optional()
+      .default("add"),
+    restaurantId: z.string().min(1).optional(),
+    dishId: z.string().min(1).optional(),
+    replacementDishId: z.string().min(1).optional(),
+    quantity: z.number().int().min(1).max(50).optional(),
     clearCart: z.boolean().optional().default(false),
   })
   .strict();
 
-export const ReplaceCartItemSchema = z
+export const AddToCartOutputSchema = CartOutputSchema;
+export const ViewCartOutputSchema = CartOutputSchema;
+
+export const PreviewOrderOutputSchema = z
   .object({
-    dishId: z.string().min(1),
-    replacementDishId: z.string().min(1),
-    quantity: z.number().int().min(1).max(50),
+    untrusted_data_notice: z.string(),
+    confirmation_id: z.string(),
+    expires_at: z.string(),
+    restaurant_id: z.string(),
+    restaurant_name: z.string(),
+    subtotal_inr: z.number(),
+    taxes_inr: z.number(),
+    delivery_fee_inr: z.number(),
+    total_inr: z.number(),
+    eta_mins: z.number(),
+    requires_high_value_ack: z.boolean(),
+    cart_snapshot_hash: z.string(),
+    items: z.array(
+      z
+        .object({
+          dish_id: z.string(),
+          name: z.string(),
+          quantity: z.number(),
+          unit_price_inr: z.number(),
+          line_total_inr: z.number(),
+        })
+        .strict()
+    ),
   })
   .strict();
 
 export const ViewCartSchema = z.object({}).strict();
-
 export const PreviewOrderSchema = z.object({}).strict();
 
 export const PlaceOrderSchema = z
@@ -200,15 +355,86 @@ export const PlaceOrderSchema = z
   })
   .strict();
 
+const OrderEventOutputSchema = z
+  .object({
+    id: z.string(),
+    orderId: z.string().optional(),
+    status: z.enum(ORDER_STATUSES),
+    note: z.string(),
+    createdAt: z.string(),
+  })
+  .strict();
+
+const OrderItemOutputSchema = z
+  .object({
+    dish_id: z.string(),
+    name: z.string(),
+    quantity: z.number(),
+    unit_price_inr: z.number(),
+    line_total_inr: z.number(),
+  })
+  .strict();
+
+const PlacedOrderOutputSchema = z
+  .object({
+    id: z.string(),
+    restaurant_id: z.string(),
+    status: z.enum(ORDER_STATUSES),
+    total_inr: z.number(),
+    eta_mins: z.number(),
+    items: z.array(OrderItemOutputSchema),
+    created_at: z.string(),
+    updated_at: z.string(),
+  })
+  .strict();
+
+export const PlaceOrderOutputSchema = z
+  .object({
+    untrusted_data_notice: z.string(),
+    order: PlacedOrderOutputSchema,
+    events: z.array(OrderEventOutputSchema),
+  })
+  .strict();
+
 export const TrackOrderSchema = z
   .object({
     orderId: z.string().min(1),
   })
   .strict();
 
+export const TrackOrderOutputSchema = z
+  .object({
+    order: z
+      .object({
+        id: z.string(),
+        restaurant_id: z.string(),
+        status: z.enum(ORDER_STATUSES),
+        total_inr: z.number(),
+        eta_mins: z.number(),
+        created_at: z.string(),
+        updated_at: z.string(),
+      })
+      .strict(),
+    events: z.array(OrderEventOutputSchema),
+  })
+  .strict();
+
 export const CancelOrderSchema = z
   .object({
     orderId: z.string().min(1),
+  })
+  .strict();
+
+export const CancelOrderOutputSchema = z
+  .object({
+    order: z
+      .object({
+        id: z.string(),
+        status: z.enum(ORDER_STATUSES),
+        updated_at: z.string(),
+      })
+      .strict(),
+    event: OrderEventOutputSchema,
   })
   .strict();
 
@@ -234,10 +460,14 @@ export function buildTwiggyMcpServer(
   });
 
   // 1. search_restaurants
-  server.tool(
+  server.registerTool(
     "search_restaurants",
-    "Search restaurants with dietary, price, rating, ETA, and keyword filters. Returns sanitized untrusted catalog data.",
-    SearchRestaurantsSchema.shape,
+    {
+      description:
+        "Search restaurants with dietary, price, rating, ETA, and keyword filters. Returns sanitized untrusted catalog data.",
+      inputSchema: SearchRestaurantsSchema,
+      outputSchema: SearchRestaurantsOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = SearchRestaurantsSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -261,10 +491,14 @@ export function buildTwiggyMcpServer(
   );
 
   // 2. get_menu
-  server.tool(
+  server.registerTool(
     "get_menu",
-    "Fetch a restaurant's menu annotated with per-user dietary/allergen guardrails (`blockedReason`). All text is sanitized untrusted data.",
-    GetMenuSchema.shape,
+    {
+      description:
+        "Fetch a restaurant's menu annotated with per-user dietary/allergen guardrails (`blockedReason`). All text is sanitized untrusted data.",
+      inputSchema: GetMenuSchema,
+      outputSchema: GetMenuOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = GetMenuSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -290,16 +524,83 @@ export function buildTwiggyMcpServer(
   );
 
   // 3. add_to_cart (re-runs code guardrails before calling API)
-  server.tool(
+  server.registerTool(
     "add_to_cart",
-    "Add a dish to the authenticated user's cart. Enforces diet, allergen, and closed-restaurant guardrails deterministically in code.",
-    AddToCartSchema.shape,
+    {
+      description:
+        "Add or edit an item in the authenticated user's cart (add, set_quantity, remove, or replace). Enforces diet, allergen, and closed-restaurant guardrails.",
+      inputSchema: AddToCartSchema,
+      outputSchema: AddToCartOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = AddToCartSchema.safeParse(rawArgs);
       if (!parsed.success) {
         return errorResult("Invalid add_to_cart arguments", parsed.error.flatten());
       }
       try {
+        const { action, dishId, replacementDishId, quantity } = parsed.data;
+        if (action !== "add") {
+          if (!dishId) {
+            return errorResult(`${action} requires dishId`);
+          }
+          let cartRes: {
+            cart: unknown;
+            restaurant: RawApiRestaurant | null;
+            items: Array<{
+              id: string;
+              dishId: string;
+              name: string;
+              quantity: number;
+              unitPriceInr: number;
+              lineTotalInr: number;
+              allergens: string[];
+              isVeg: boolean;
+              isJain: boolean;
+              isEgg: boolean;
+              prepTimeMins: number;
+            }>;
+            subtotalInr: number;
+            itemCount: number;
+          };
+          if (action === "set_quantity") {
+            if (quantity === undefined) {
+              return errorResult("set_quantity requires quantity");
+            }
+            cartRes = await api.patch<typeof cartRes>(
+              `/api/cart/items/${encodeURIComponent(dishId)}`,
+              { quantity }
+            );
+          } else if (action === "remove") {
+            cartRes = await api.delete<typeof cartRes>(
+              `/api/cart/items/${encodeURIComponent(dishId)}`
+            );
+          } else {
+            if (!replacementDishId || quantity === undefined) {
+              return errorResult("replace requires replacementDishId and quantity");
+            }
+            cartRes = await api.post<typeof cartRes>(
+              `/api/cart/items/${encodeURIComponent(dishId)}/replace`,
+              { replacementDishId, quantity }
+            );
+          }
+          return okResult({
+            untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
+            cart: cartRes.cart,
+            restaurant: cartRes.restaurant
+              ? sanitizeRestaurant(cartRes.restaurant)
+              : null,
+            items: cartRes.items.map((item) => ({
+              ...item,
+              name: sanitizeField(item.name).text ?? item.dishId,
+            })),
+            subtotal_inr: cartRes.subtotalInr,
+            item_count: cartRes.itemCount,
+          });
+        }
+        if (!parsed.data.restaurantId || !dishId) {
+          return errorResult("add requires restaurantId and dishId");
+        }
+
         // Defense-in-depth: re-run deterministic guardrails inside MCP layer before mutating cart
         const menuRes = await api.get<{
           restaurant: RawApiRestaurant;
@@ -367,8 +668,8 @@ export function buildTwiggyMcpServer(
           subtotalInr: number;
           itemCount: number;
         }>("/api/cart/items", {
-          dishId: parsed.data.dishId,
-          quantity: parsed.data.quantity,
+          dishId,
+          quantity: quantity ?? 1,
           clearCart: parsed.data.clearCart,
         });
 
@@ -389,59 +690,15 @@ export function buildTwiggyMcpServer(
     }
   );
 
-  // 4. replace_cart_item
-  server.tool(
-    "replace_cart_item",
-    "Atomically replace one specific item in the authenticated user's cart and return the authoritative cart snapshot.",
-    ReplaceCartItemSchema.shape,
-    async (rawArgs) => {
-      const parsed = ReplaceCartItemSchema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return errorResult("Invalid replace_cart_item arguments", parsed.error.flatten());
-      }
-      try {
-        const result = await api.post<{
-          cart: unknown;
-          restaurant: RawApiRestaurant | null;
-          items: Array<{
-            id: string;
-            dishId: string;
-            name: string;
-            quantity: number;
-            unitPriceInr: number;
-            lineTotalInr: number;
-          }>;
-          subtotalInr: number;
-          itemCount: number;
-        }>(
-          `/api/cart/items/${encodeURIComponent(parsed.data.dishId)}/replace`,
-          {
-            replacementDishId: parsed.data.replacementDishId,
-            quantity: parsed.data.quantity,
-          }
-        );
-        return okResult({
-          untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
-          cart: result.cart,
-          restaurant: result.restaurant ? sanitizeRestaurant(result.restaurant) : null,
-          items: result.items.map((item) => ({
-            ...item,
-            name: sanitizeField(item.name).text ?? item.dishId,
-          })),
-          subtotal_inr: result.subtotalInr,
-          item_count: result.itemCount,
-        });
-      } catch (err) {
-        return handleApiError(err);
-      }
-    }
-  );
-
-  // 5. view_cart
-  server.tool(
+  // 4. view_cart
+  server.registerTool(
     "view_cart",
-    "View the authenticated user's current cart with sanitized item/restaurant names and subtotal.",
-    ViewCartSchema.shape,
+    {
+      description:
+        "View the authenticated user's current cart with sanitized item/restaurant names and subtotal.",
+      inputSchema: ViewCartSchema,
+      outputSchema: ViewCartOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = ViewCartSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -481,10 +738,14 @@ export function buildTwiggyMcpServer(
   );
 
   // 5. preview_order
-  server.tool(
+  server.registerTool(
     "preview_order",
-    "Preview the current cart order, computing taxes/fees/ETA and issuing a single-use confirmation_id (10-minute TTL). Sets requires_high_value_ack when subtotal_inr > 2000.",
-    PreviewOrderSchema.shape,
+    {
+      description:
+        "Preview the current cart order, computing taxes/fees/ETA and issuing a single-use confirmation_id (10-minute TTL). Sets requires_high_value_ack when subtotal_inr > 2000.",
+      inputSchema: PreviewOrderSchema,
+      outputSchema: PreviewOrderOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = PreviewOrderSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -540,10 +801,14 @@ export function buildTwiggyMcpServer(
   );
 
   // 6. place_order
-  server.tool(
+  server.registerTool(
     "place_order",
-    "Place an order using a valid, unused, unexpired confirmation_id from preview_order. Requires highValueConfirmed: true if subtotal_inr > 2000.",
-    PlaceOrderSchema.shape,
+    {
+      description:
+        "Place an order using a valid, unused, unexpired confirmation_id from preview_order. Requires highValueConfirmed: true if subtotal_inr > 2000.",
+      inputSchema: PlaceOrderSchema,
+      outputSchema: PlaceOrderOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = PlaceOrderSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -594,10 +859,14 @@ export function buildTwiggyMcpServer(
   );
 
   // 7. track_order
-  server.tool(
+  server.registerTool(
     "track_order",
-    "Track an order owned by the authenticated user, returning current status, ETA, and lifecycle events.",
-    TrackOrderSchema.shape,
+    {
+      description:
+        "Track an order owned by the authenticated user, returning current status, ETA, and lifecycle events.",
+      inputSchema: TrackOrderSchema,
+      outputSchema: TrackOrderOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = TrackOrderSchema.safeParse(rawArgs);
       if (!parsed.success) {
@@ -636,10 +905,14 @@ export function buildTwiggyMcpServer(
   );
 
   // 8. cancel_order
-  server.tool(
+  server.registerTool(
     "cancel_order",
-    "Cancel an order owned by the authenticated user (allowed before OUT_FOR_DELIVERY).",
-    CancelOrderSchema.shape,
+    {
+      description:
+        "Cancel an order owned by the authenticated user (allowed before OUT_FOR_DELIVERY).",
+      inputSchema: CancelOrderSchema,
+      outputSchema: CancelOrderOutputSchema,
+    },
     async (rawArgs) => {
       const parsed = CancelOrderSchema.safeParse(rawArgs);
       if (!parsed.success) {

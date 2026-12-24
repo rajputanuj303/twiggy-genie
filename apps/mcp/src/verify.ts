@@ -68,7 +68,27 @@ async function main() {
   await client.connect(transport);
 
   const { tools } = await client.listTools();
-  console.log(`[verify] Connected! Tools (${tools.length}):`, tools.map((t) => t.name).join(", "));
+  const expectedTools = [
+    "add_to_cart",
+    "cancel_order",
+    "get_menu",
+    "place_order",
+    "preview_order",
+    "search_restaurants",
+    "track_order",
+    "view_cart",
+  ];
+  const actualTools = tools.map((tool) => tool.name).sort();
+  if (JSON.stringify(actualTools) !== JSON.stringify(expectedTools)) {
+    throw new Error(`Unexpected MCP tools: ${actualTools.join(", ")}`);
+  }
+  if (tools.some((tool) => !tool.outputSchema)) {
+    throw new Error("One or more MCP tools are missing an output schema");
+  }
+  console.log(
+    `[verify] Connected! Tools (${tools.length}):`,
+    tools.map((tool) => tool.name).join(", ")
+  );
 
   const searchRes = await client.callTool({
     name: "search_restaurants",

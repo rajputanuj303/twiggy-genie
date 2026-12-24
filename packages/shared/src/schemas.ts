@@ -82,9 +82,19 @@ export const SearchRestaurantsQuerySchema = z.object({
   city: z.string().optional(),
   cuisine: z.string().optional(),
   q: z.string().optional(),
+  veg: z.boolean().optional(),
+  jain: z.boolean().optional(),
+  eggetarian: z.boolean().optional(),
+  maxPrice: z.number().nonnegative().optional(),
+  minRating: z.number().min(0).max(5).optional(),
+  maxEta: z.number().nonnegative().optional(),
+  includeClosed: z.boolean().default(false),
   openOnly: z.boolean().optional(),
   limit: z.number().int().min(1).max(120).default(20),
 });
+export type SearchRestaurantsQuery = z.infer<
+  typeof SearchRestaurantsQuerySchema
+>;
 
 export const AddToCartInputSchema = z.object({
   dishId: z.string().min(1),
