@@ -4,7 +4,7 @@ import { createApp } from "./app.js";
 import { OrderSimulator } from "./lib/orderSimulator.js";
 import { DrizzleCommerceStore } from "./store/drizzleStore.js";
 
-const port = Number(process.env.API_PORT ?? process.env.PORT ?? 4000);
+const port = Number(process.env.PORT ?? process.env.API_PORT ?? 4000);
 const store = new DrizzleCommerceStore();
 const simulator = new OrderSimulator(store);
 const app = createApp({ store, simulator });

@@ -102,7 +102,7 @@ const isDirectRun =
   import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/").split("/").pop() ?? "");
 
 if (isDirectRun) {
-  const port = Number(process.env.MCP_PORT ?? process.env.PORT ?? 4100);
+  const port = Number(process.env.PORT ?? process.env.MCP_PORT ?? 4100);
   const app = createMcpApp();
   app.listen(port, () => {
     console.log(`[mcp] Twiggy Genie MCP server listening on http://localhost:${port}`);

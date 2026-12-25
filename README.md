@@ -59,12 +59,13 @@ Configure secrets in the service dashboards (never in client-prefixed variables)
 
 | Service | Required / recommended variables |
 | --- | --- |
-| Render API | Existing `DATABASE_URL`, `AUTH_SECRET`, `TOKEN_PEPPER`; set `WEB_BASE_URL` to the Vercel site URL and optionally `WEATHER_API_URL`. Keep the existing `CORS_ORIGINS` allowlist. |
-| Render MCP | Existing `API_BASE_URL` pointing to the deployed API; preserve bearer verification and `/mcp` configuration. |
-| Vercel web | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_MCP_URL`, `AGENT_ENGINE=langgraph`, `GEMINI_API_KEY`, and optionally `GEMINI_MODEL`. Gemini credentials are server-side only; do not prefix them with `NEXT_PUBLIC_`. |
+| Render API | Existing `DATABASE_URL`, `AUTH_SECRET`, `TOKEN_PEPPER`; set `WEB_BASE_URL` to the web origin and optionally `WEATHER_API_URL`. Keep `CORS_ORIGINS` aligned with the web origin. Leave `API_PORT` unset so Render's `PORT` is used. |
+| Render MCP | `API_BASE_URL` pointing to the deployed API; preserve bearer verification and `/mcp` configuration. Leave `MCP_PORT` unset so Render's `PORT` is used. |
+| Vercel web | `API_BASE_URL`, `NEXT_PUBLIC_API_URL`, `MCP_PUBLIC_URL`, `NEXT_PUBLIC_MCP_URL`, `AGENT_ENGINE=langgraph`, and `GEMINI_API_KEY` (optionally `GEMINI_MODEL`). Use deployed API/MCP URLs; `MCP_PUBLIC_URL` must end in `/mcp`. Gemini credentials are server-side only; do not prefix them with `NEXT_PUBLIC_`. |
 | Database | Apply the new Drizzle schema before deployment with `pnpm db:push` (or your normal migration release step). |
 
 Weather uses Open-Meteo by default and does not require an API key. Set `WEATHER_API_URL` only when using a compatible provider endpoint.
+The web `start` script and both Node services honor Render's injected `PORT`; do not pin those services to local development ports in Render settings.
 
 ### Running against Neon in Windows PowerShell
 
