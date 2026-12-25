@@ -74,6 +74,10 @@ function summarizeResult(
     }
     case "cancel_order":
       return "Order cancelled";
+    case "create_group_order":
+      return `Group order created: ${String(data.shareCode ?? "")}`;
+    case "get_context_suggestions":
+      return `Loaded ${(data.suggestions as unknown[] | undefined)?.length ?? 0} context suggestion(s)`;
     default:
       return "Completed";
   }

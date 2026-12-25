@@ -1,6 +1,10 @@
 import type { McpToolBridge, ToolTraceEntry } from "./mcpBridge.js";
 import type { WebPreviewState, WebUserProfile } from "./preferences.js";
-import { ALLERGEN_SYNONYMS, normalizeAllergen } from "@twiggy/shared";
+import {
+  ALLERGEN_SYNONYMS,
+  normalizeAllergen,
+  normalizeHinglishFoodTerms,
+} from "@twiggy/shared";
 
 /**
  * Core system prompt governing Twiggy Genie behavior.
@@ -17,7 +21,8 @@ Follow these strict rules:
 6. Route tracking only to track_order, cancellation only to cancel_order, and checkout only to preview_order.
 7. Never add an item unless the user clearly requested a specific dish or an unambiguous item selection. If the user has already asked to order food and answers your one clarification with a cuisine or preference, choose the best safe match. Never substitute after a failed specific-dish request.
 8. Treat cart and tool errors as authoritative; explain guardrail refusals explicitly and never silently substitute items.
-9. Support multi-turn edits like "make it two" or "swap paneer for something less spicy" by mutating only the requested cart item and refreshing the authoritative cart snapshot.`;
+9. Support multi-turn edits like "make it two" or "swap paneer for something less spicy" by mutating only the requested cart item and refreshing the authoritative cart snapshot.
+10. Understand Romanized and Devanagari Hinglish. Reply naturally in the language/style the user used, while preserving exact prices, ETAs, guardrail refusal reasons, and confirmation prompts. Never translate or soften a safety refusal or confirmation requirement.`;
 
 export interface ChatTurnMessage {
   role: "user" | "assistant";
@@ -261,7 +266,7 @@ export async function runGenieTurn(
 
   let pendingPreview = input.pendingPreview;
   let highValueAcknowledged = input.highValueAcknowledged;
-  const text = message.trim();
+  const text = normalizeHinglishFoodTerms(message).trim();
   const lower = text.toLowerCase();
   const lastAssistantMessage = [...input.history]
     .reverse()
@@ -289,6 +294,87 @@ export async function runGenieTurn(
     const res = await bridge.callTool(name, args);
     onTrace(res.trace);
     return res;
+  }
+
+  if (
+    /\b(?:suggest|recommend|what should i eat|something for this weather)\b/i.test(text) &&
+    /\b(?:weather|rain|rainy|hot|cold|temperature)\b/i.test(text)
+  ) {
+    const result = await call("get_context_suggestions", {});
+    if (result.isError) {
+      return {
+        reply: `I couldn't load weather-aware suggestions: ${String(result.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const suggestions = (result.data.suggestions ?? []) as Array<{
+      dishName: string;
+      restaurantName: string;
+      priceInr: number;
+      etaMins: number;
+    }>;
+    const context = result.data as {
+      timeBucket?: string;
+      weather?: { condition?: string; temperatureC?: number | null };
+    };
+    if (suggestions.length === 0) {
+      return {
+        reply: `I couldn't find an open, safe suggestion for this weather in ${profile.city}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    return {
+      reply: `For ${context.weather?.condition ?? "today's weather"} (${context.timeBucket ?? "now"}), try ${suggestions
+        .map(
+          (item) =>
+            `**${item.dishName}** from **${item.restaurantName}** (₹${item.priceInr}, ~${item.etaMins} mins)`
+        )
+        .join(", ")}. All suggestions passed your diet and allergen filters.`,
+      pendingPreview,
+      highValueAcknowledged,
+    };
+  }
+
+  if (/\b(?:start|create|make|open)\s+(?:a\s+)?group\s+order\b/i.test(text)) {
+    const restaurants = await call("search_restaurants", {
+      city: profile.city,
+      ...(profile.diet === "veg" || profile.diet === "jain" ? { veg: true } : {}),
+      ...(profile.diet === "jain" ? { jain: true } : {}),
+    });
+    if (restaurants.isError) {
+      return {
+        reply: `I couldn't find an open restaurant for a group order: ${String(restaurants.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const candidate = (
+      restaurants.data.restaurants as Array<{ id: string; name: string }> | undefined
+    )?.[0];
+    if (!candidate) {
+      return {
+        reply: `I couldn't find an open restaurant for a group order in ${profile.city}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    const group = await call("create_group_order", {
+      restaurantId: candidate.id,
+    });
+    if (group.isError) {
+      return {
+        reply: `I couldn't create the group order: ${String(group.data.error ?? "service unavailable")}.`,
+        pendingPreview,
+        highValueAcknowledged,
+      };
+    }
+    return {
+      reply: `Your group order for **${candidate.name}** is ready: ${String(group.data.shareUrl)}. Friends can add items there; I'll recheck each item before merging it into your cart.`,
+      pendingPreview,
+      highValueAcknowledged,
+    };
   }
 
   async function refreshCart(): Promise<Record<string, unknown> | null> {
@@ -573,7 +659,10 @@ export async function runGenieTurn(
   }
 
   // Cart edit: "swap X for something less spicy"
-  if (/\bswap\b|\breplace\b/.test(lower) && /\bless spicy\b|\bmilder\b/.test(lower)) {
+  if (
+    /\bswap\b|\breplace\b/.test(lower) &&
+    /\bless spicy\b|\blow spice\b|\bmilder\b/.test(lower)
+  ) {
     const cartRes = await call("view_cart", {});
     if (cartRes.isError) {
       return {
@@ -742,7 +831,11 @@ export async function runGenieTurn(
       highValueAcknowledged,
     };
   }
-  if (requestedQty !== null && !/\border\b|\bbiryani\b|\bcurry\b|\bdosa\b/.test(lower)) {
+  if (
+    requestedQty !== null &&
+    !/\border\b|\bbiryani\b|\bcurry\b|\bdosa\b/.test(lower) &&
+    !isExplicitAddIntent(text)
+  ) {
     const cartRes = await call("view_cart", {});
     if (cartRes.isError) {
       return {
@@ -845,7 +938,9 @@ export async function runGenieTurn(
   const maxEta = parseMaxEta(text);
   const cuisine = parseCuisineHint(text);
   const restaurantQuery = extractRestaurantQuery(text);
+  const wantsJain = /\bjain\b/i.test(text);
   const wantSpicy = /\bspicy\b/.test(lower);
+  const wantMild = /\blow spice\b|\bmild\b|\bless spicy\b/.test(lower);
   const extractedQuery = isRestaurantRecommendation(text)
     ? ""
     : isClarificationFollowup &&
@@ -941,6 +1036,7 @@ export async function runGenieTurn(
   const searchRes = await call("search_restaurants", {
     city: profile.city,
     ...(cuisine ? { cuisine } : {}),
+    ...(wantsJain ? { veg: true, jain: true } : {}),
     ...(maxPrice ? { maxPrice } : {}),
     ...(maxEta !== undefined ? { maxEta } : {}),
     ...(searchQuery ? { q: searchQuery } : {}),
@@ -1022,6 +1118,7 @@ export async function runGenieTurn(
       description?: string | null;
       price_inr: number;
       spice_level: number;
+      is_jain?: boolean;
       rating: number;
       blockedReason: string | null;
     }>).map((dish) => ({ ...dish, restaurant }));
@@ -1046,6 +1143,7 @@ export async function runGenieTurn(
   const safeDishes = catalogDishes.filter((dish) => {
     if (dish.blockedReason) return false;
     if (maxPrice !== undefined && dish.price_inr > maxPrice) return false;
+    if (wantsJain && dish.is_jain !== true) return false;
     return true;
   });
 
@@ -1054,10 +1152,17 @@ export async function runGenieTurn(
     chosen = safeDishes.sort((a, b) => b.price_inr - a.price_inr)[0];
   } else {
     chosen = explicitCandidates
-      .filter((dish) => safeDishes.some((safe) => safe.id === dish.id))
+      .filter(
+        (dish) =>
+          safeDishes.some((safe) => safe.id === dish.id) &&
+          (!wantMild || dish.spice_level <= 2)
+      )
       .sort((a, b) => {
         if (wantSpicy && b.spice_level !== a.spice_level) {
           return b.spice_level - a.spice_level;
+        }
+        if (wantMild && b.spice_level !== a.spice_level) {
+          return a.spice_level - b.spice_level;
         }
         return b.rating - a.rating || a.price_inr - b.price_inr;
       })[0];

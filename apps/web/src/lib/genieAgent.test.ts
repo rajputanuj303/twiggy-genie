@@ -126,6 +126,101 @@ function makeHarness(
 }
 
 describe("Genie MCP-driven ordering flow", () => {
+  it("normalizes a Hinglish peanut term before deciding whether to add the item", async () => {
+    const harness = makeHarness({
+      search_restaurants: { restaurants: [restaurant], count: 1 },
+      get_menu: { restaurant, dishes: [plainDosa], count: 1 },
+    });
+    const result = await runGenieTurn({
+      ...harness.input,
+      profile: { ...profile, allergens: ["peanut"] },
+      message: "Add moongfali chutney idli",
+    });
+    expect(result.reply).toMatch(/peanut allergen profile/i);
+    expect(harness.callTool).not.toHaveBeenCalledWith(
+      "add_to_cart",
+      expect.anything()
+    );
+  });
+
+  it("normalizes Romanized quantity language to two items", async () => {
+    const existingCart = cartData([
+      {
+        id: "item-1",
+        dishId: "dish-1",
+        name: "Plain Dosa",
+        quantity: 1,
+        unitPriceInr: 180,
+      },
+    ]);
+    const harness = makeHarness({
+      view_cart: existingCart,
+      add_to_cart: existingCart,
+    });
+    await runGenieTurn({
+      ...harness.input,
+      history: [
+        { role: "assistant", content: "Which specific dish would you like me to add?" },
+      ],
+      message: "do kar do",
+    });
+    expect(harness.callTool).toHaveBeenCalledWith(
+      "add_to_cart",
+      expect.objectContaining({
+        action: "set_quantity",
+        dishId: "dish-1",
+        quantity: 2,
+      })
+    );
+  });
+
+  it("discovers a requested dish before interpreting a spoken 'for two' quantity", async () => {
+    const idliSambar = { ...plainDosa, id: "dish-idli", name: "Idli Sambar" };
+    const harness = makeHarness({
+      search_restaurants: { restaurants: [restaurant], count: 1 },
+      get_menu: { restaurant, dishes: [idliSambar], count: 1 },
+      add_to_cart: cartData([
+        {
+          id: "item-1",
+          dishId: idliSambar.id,
+          name: idliSambar.name,
+          quantity: 2,
+          unitPriceInr: 180,
+        },
+      ]),
+      view_cart: cartData([]),
+      preview_order: {
+        confirmation_id: "preview-id",
+        expires_at: "2030-01-01T00:00:00.000Z",
+        restaurant_id: restaurant.id,
+        restaurant_name: restaurant.name,
+        subtotal_inr: 360,
+        taxes_inr: 18,
+        delivery_fee_inr: 40,
+        total_inr: 418,
+        eta_mins: 25,
+        requires_high_value_ack: false,
+        items: [
+          {
+            dish_id: idliSambar.id,
+            name: idliSambar.name,
+            quantity: 2,
+            unit_price_inr: 180,
+            line_total_inr: 360,
+          },
+        ],
+      },
+    });
+    await runGenieTurn({
+      ...harness.input,
+      message: "Add idli sambar for two, please",
+    });
+    expect(harness.callTool).toHaveBeenCalledWith(
+      "add_to_cart",
+      expect.objectContaining({ dishId: idliSambar.id, quantity: 2 })
+    );
+  });
+
   it("asks once for an underspecified order, then acts on the cuisine answer", async () => {
     const harness = makeHarness({
       search_restaurants: { restaurants: [restaurant], count: 1 },

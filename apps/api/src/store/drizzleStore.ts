@@ -6,6 +6,8 @@ import {
   carts,
   dishes,
   getDb,
+  groupOrderItems,
+  groupOrders,
   orderConfirmations,
   orderEvents,
   orders,
@@ -17,6 +19,9 @@ import type {
   CartWithDetails,
   CommerceStore,
   DishRecord,
+  GroupOrderItemRecord,
+  GroupOrderRecord,
+  GroupOrderStatus,
   OrderConfirmationRecord,
   OrderEventRecord,
   OrderRecord,
@@ -504,6 +509,16 @@ export class DrizzleCommerceStore implements CommerceStore {
         .returning();
 
       await tx.delete(carts).where(eq(carts.userId, input.userId));
+      await tx
+        .update(groupOrders)
+        .set({ status: "ORDERED" })
+        .where(
+          and(
+            eq(groupOrders.hostUserId, input.userId),
+            eq(groupOrders.restaurantId, input.restaurantId),
+            eq(groupOrders.status, "LOCKED")
+          )
+        );
       return { order, event };
     });
   }
@@ -595,6 +610,168 @@ export class DrizzleCommerceStore implements CommerceStore {
           "PREPARING",
           "OUT_FOR_DELIVERY",
         ])
+      );
+  }
+
+  async createGroupOrder(
+    input: Parameters<CommerceStore["createGroupOrder"]>[0]
+  ): Promise<GroupOrderRecord> {
+    const db = getDb();
+    const [row] = await db.insert(groupOrders).values(input).returning();
+    return row;
+  }
+
+  async getGroupOrderByCode(
+    shareCode: string
+  ): Promise<GroupOrderRecord | null> {
+    const db = getDb();
+    const [row] = await db
+      .select()
+      .from(groupOrders)
+      .where(eq(groupOrders.shareCode, shareCode))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async listGroupOrderItems(
+    groupOrderId: string
+  ): Promise<GroupOrderItemRecord[]> {
+    const db = getDb();
+    return db
+      .select()
+      .from(groupOrderItems)
+      .where(eq(groupOrderItems.groupOrderId, groupOrderId))
+      .orderBy(asc(groupOrderItems.id));
+  }
+
+  async createGroupOrderItem(
+    input: Parameters<CommerceStore["createGroupOrderItem"]>[0]
+  ): Promise<GroupOrderItemRecord> {
+    const db = getDb();
+    return db.transaction(async (tx) => {
+      const [group] = await tx
+        .select()
+        .from(groupOrders)
+        .where(eq(groupOrders.id, input.groupOrderId))
+        .limit(1)
+        .for("update");
+      if (
+        !group ||
+        group.status !== "OPEN" ||
+        group.expiresAt.getTime() <= Date.now()
+      ) {
+        throw new Error("GROUP_ORDER_NOT_OPEN");
+      }
+      const [row] = await tx
+        .insert(groupOrderItems)
+        .values(input)
+        .returning();
+      return row;
+    });
+  }
+
+  async transitionGroupOrderStatus(
+    id: string,
+    from: GroupOrderStatus,
+    to: GroupOrderStatus
+  ): Promise<boolean> {
+    const db = getDb();
+    const rows = await db
+      .update(groupOrders)
+      .set({ status: to })
+      .where(and(eq(groupOrders.id, id), eq(groupOrders.status, from)))
+      .returning({ id: groupOrders.id });
+    return rows.length > 0;
+  }
+
+  async mergeGroupOrderToCart(input: {
+    hostUserId: string;
+    groupOrderId: string;
+    restaurantId: string;
+    expectedItemCount: number;
+    items: Array<{ dishId: string; quantity: number; unitPriceInr: number }>;
+  }): Promise<boolean> {
+    const db = getDb();
+    return db.transaction(async (tx) => {
+      const now = new Date();
+      const locked = await tx
+        .update(groupOrders)
+        .set({ status: "LOCKED" })
+        .where(
+          and(
+            eq(groupOrders.id, input.groupOrderId),
+            eq(groupOrders.hostUserId, input.hostUserId),
+            eq(groupOrders.restaurantId, input.restaurantId),
+            eq(groupOrders.status, "OPEN"),
+            gt(groupOrders.expiresAt, now)
+          )
+        )
+        .returning({ id: groupOrders.id });
+      if (locked.length === 0) return false;
+        const actualItems = await tx
+          .select({ id: groupOrderItems.id })
+          .from(groupOrderItems)
+          .where(eq(groupOrderItems.groupOrderId, input.groupOrderId));
+        if (actualItems.length !== input.expectedItemCount) {
+          throw new Error("GROUP_ORDER_CHANGED");
+        }
+
+      let [cart] = await tx
+        .select()
+        .from(carts)
+        .where(eq(carts.userId, input.hostUserId))
+        .limit(1)
+        .for("update");
+      if (cart && cart.restaurantId !== input.restaurantId) {
+        throw new Error("CART_RESTAURANT_CONFLICT");
+      }
+      if (!cart) {
+        [cart] = await tx
+          .insert(carts)
+          .values({
+            userId: input.hostUserId,
+            restaurantId: input.restaurantId,
+            updatedAt: now,
+          })
+          .returning();
+      }
+
+      for (const item of input.items) {
+        await tx
+          .insert(cartItems)
+          .values({
+            cartId: cart.id,
+            dishId: item.dishId,
+            quantity: item.quantity,
+            unitPriceInr: item.unitPriceInr,
+          })
+          .onConflictDoUpdate({
+            target: [cartItems.cartId, cartItems.dishId],
+            set: {
+              quantity: sql`${cartItems.quantity} + ${item.quantity}`,
+              unitPriceInr: item.unitPriceInr,
+            },
+          });
+      }
+      await tx.update(carts).set({ updatedAt: now }).where(eq(carts.id, cart.id));
+      return true;
+    });
+  }
+
+  async markMergedGroupOrdersOrdered(
+    hostUserId: string,
+    restaurantId: string
+  ): Promise<void> {
+    const db = getDb();
+    await db
+      .update(groupOrders)
+      .set({ status: "ORDERED" })
+      .where(
+        and(
+          eq(groupOrders.hostUserId, hostUserId),
+          eq(groupOrders.restaurantId, restaurantId),
+          eq(groupOrders.status, "LOCKED")
+        )
       );
   }
 }

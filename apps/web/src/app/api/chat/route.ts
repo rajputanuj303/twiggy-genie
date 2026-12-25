@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { McpToolBridge } from "@/lib/mcpBridge";
-import { runGenieTurn } from "@/lib/genieAgent";
+import { runGenieTurn, type GenieTurnInput } from "@/lib/genieAgent";
+import { createAgentRunner } from "@/agent/runner";
 import type { WebPreviewState, WebUserProfile } from "@/lib/preferences";
 
 export const runtime = "nodejs";
@@ -125,8 +126,9 @@ export async function POST(req: NextRequest) {
       };
 
       const bridge = new McpToolBridge(bearerToken);
+      let streamedReply = false;
       try {
-        const result = await runGenieTurn({
+        const input: GenieTurnInput = {
           message,
           history: parsed.data.history,
           profile,
@@ -148,7 +150,17 @@ export async function POST(req: NextRequest) {
             send("preview", preview);
           },
           onOrder: (order) => send("order", order),
-        });
+        };
+        const result =
+          process.env.GEMINI_API_KEY && !pending
+            ? await createAgentRunner().run({
+                ...input,
+                onDelta: (text) => {
+                  streamedReply = true;
+                  send("token", { text });
+                },
+              })
+            : await runGenieTurn(input);
         if (result.pendingPreview) {
           pendingCheckouts.set(profile.id, {
             preview: result.pendingPreview,
@@ -159,10 +171,12 @@ export async function POST(req: NextRequest) {
         }
 
         // Stream assistant reply smoothly in small word chunks
-        const tokens = result.reply.match(/\S+\s*/g) ?? [result.reply];
-        for (const chunk of tokens) {
-          send("token", { text: chunk });
-          await new Promise((resolve) => setTimeout(resolve, 8));
+        if (!streamedReply) {
+          const tokens = result.reply.match(/\S+\s*/g) ?? [result.reply];
+          for (const chunk of tokens) {
+            send("token", { text: chunk });
+            await new Promise((resolve) => setTimeout(resolve, 8));
+          }
         }
 
         send("done", {

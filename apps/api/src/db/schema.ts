@@ -31,6 +31,12 @@ export const orderStatusEnum = pgEnum("order_status", [
   "CANCELLED",
 ]);
 
+export const groupOrderStatusEnum = pgEnum("group_order_status", [
+  "OPEN",
+  "LOCKED",
+  "ORDERED",
+]);
+
 export const users = pgTable(
   "users",
   {
@@ -248,4 +254,51 @@ export const orderEvents = pgTable(
       .defaultNow(),
   },
   (table) => [index("order_events_order_idx").on(table.orderId)]
+);
+
+export const groupOrders = pgTable(
+  "group_orders",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    shareCode: text("share_code").notNull().unique(),
+    hostUserId: uuid("host_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    restaurantId: text("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "restrict" }),
+    status: groupOrderStatusEnum("status").notNull().default("OPEN"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("group_orders_host_status_idx").on(table.hostUserId, table.status),
+    index("group_orders_expiry_idx").on(table.expiresAt),
+  ]
+);
+
+export const groupOrderItems = pgTable(
+  "group_order_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    groupOrderId: uuid("group_order_id")
+      .notNull()
+      .references(() => groupOrders.id, { onDelete: "cascade" }),
+    memberLabel: text("member_label").notNull(),
+    memberUserId: uuid("member_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    dishId: text("dish_id")
+      .notNull()
+      .references(() => dishes.id, { onDelete: "restrict" }),
+    quantity: integer("quantity").notNull(),
+    unitPriceInr: integer("unit_price_inr").notNull(),
+    guardrailStatus: text("guardrail_status").notNull(),
+  },
+  (table) => [
+    index("group_order_items_group_idx").on(table.groupOrderId),
+    index("group_order_items_member_idx").on(table.memberUserId),
+  ]
 );

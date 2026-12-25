@@ -113,7 +113,10 @@ export const ALLERGEN_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
     "ground_nut",
     "ground_nuts",
     "moongphali",
+    "moongfali",
     "singdana",
+    "मूंगफली",
+    "सिंगदाना",
     "peanut_butter",
     "peanut_oil",
     "arachis",
@@ -251,6 +254,20 @@ function cleanToken(input: string): string {
     .toLowerCase()
     .replace(/[\s-]+/g, "_")
     .replace(/^_+|_+$/g, "");
+}
+
+export function normalizeHinglishFoodTerms(text: string): string {
+  return text
+    .replace(/\b(?:moongfali|moongphali|singdana|mungfali)\b/gi, "peanut")
+    .replace(/\b(?:bina\s+pyaaz\s+(?:aur\s+)?(?:lehsun|lahsun)|jain)\b/gi, "Jain")
+    .replace(/\b(?:kam\s+teekha|kam\s+tikha|less\s+spicy)\b/gi, "low spice")
+    .replace(/\b(?:do\s+kar\s+do|do\s+karna|make\s+it\s+two)\b/gi, "make it two")
+    .replace(/मूंगफली/g, "peanut")
+    .replace(/सिंगदाना/g, "peanut")
+    .replace(/बिना\s+प्याज़\s+(?:और\s+)?लहसुन/g, "Jain")
+    .replace(/जैन/g, "Jain")
+    .replace(/कम\s+तीखा/g, "low spice")
+    .replace(/दो\s+कर\s+दो/g, "make it two");
 }
 
 function stripNegatedAllergenPhrases(text: string): string {

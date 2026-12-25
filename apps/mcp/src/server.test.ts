@@ -468,6 +468,8 @@ describe("Twiggy Genie MCP Server (Streamable HTTP)", () => {
     expect(tools.map((t) => t.name).sort()).toEqual([
       "add_to_cart",
       "cancel_order",
+      "create_group_order",
+      "get_context_suggestions",
       "get_menu",
       "place_order",
       "preview_order",

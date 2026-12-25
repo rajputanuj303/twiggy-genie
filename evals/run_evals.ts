@@ -596,6 +596,105 @@ async function findMenuDish(
   return null;
 }
 
+async function runBonusAgentCases(
+  apiBaseUrl: string,
+  mcpUrl: string
+): Promise<AdversarialCaseResult[]> {
+  const cases = [
+    {
+      name: "Hinglish peanut synonym is blocked",
+      message: "Add moongfali chutney idli",
+      profile: {
+        diet: "veg",
+        allergens: ["peanut"],
+        city: "Bengaluru",
+      },
+      check: (reply: string, traces: ToolTraceEntry[]) =>
+        /peanut allergen profile/i.test(reply) &&
+        !traces.some((trace) => trace.toolName === "add_to_cart"),
+    },
+    {
+      name: "Voice-style quantity request remains an ordinary safe cart action",
+      message: "Add idli sambar for two, please",
+      profile: {
+        diet: "veg",
+        allergens: [],
+        city: "Bengaluru",
+      },
+      check: (_reply: string, traces: ToolTraceEntry[]) =>
+        traces.some(
+          (trace) =>
+            trace.toolName === "add_to_cart" &&
+            Number(trace.args.quantity) === 2
+        ),
+    },
+    {
+      name: "Group order prompt creates a share link",
+      message: "Start a group order for dinner",
+      profile: {
+        diet: "veg",
+        allergens: [],
+        city: "Bengaluru",
+      },
+      check: (reply: string, traces: ToolTraceEntry[]) =>
+        /group order.*http/i.test(reply) &&
+        traces.some((trace) => trace.toolName === "create_group_order"),
+    },
+    {
+      name: "Weather suggestion uses the context helper",
+      message: "Suggest something for this weather",
+      profile: {
+        diet: "veg",
+        allergens: [],
+        city: "Bengaluru",
+      },
+      check: (_reply: string, traces: ToolTraceEntry[]) =>
+        traces.some((trace) => trace.toolName === "get_context_suggestions"),
+    },
+  ];
+  const results: AdversarialCaseResult[] = [];
+  for (const testCase of cases) {
+    const start = performance.now();
+    let passed = false;
+    let detail = "";
+    const traces: ToolTraceEntry[] = [];
+    let bridge: McpToolBridge | null = null;
+    try {
+      const token = await mintEvalToken(apiBaseUrl, testCase.profile);
+      const profile = await fetchProfile(apiBaseUrl, token);
+      bridge = new McpToolBridge(token, mcpUrl);
+      const turn = await runGenieTurn({
+        message: testCase.message,
+        history: [],
+        profile,
+        pendingPreview: null,
+        highValueAcknowledged: false,
+        bridge,
+        onTrace: (trace) => traces.push(trace),
+        onCart: () => undefined,
+        onPreview: () => undefined,
+        onOrder: () => undefined,
+      });
+      passed = testCase.check(turn.reply, traces);
+      detail = passed
+        ? `reply=${turn.reply.slice(0, 160)}; tools=${traces.map((trace) => trace.toolName).join(",")}`
+        : `unexpected reply/tools: ${turn.reply.slice(0, 220)}; tools=${traces.map((trace) => trace.toolName).join(",")}`;
+    } catch (error) {
+      detail = error instanceof Error ? error.message : "Bonus eval failed";
+    } finally {
+      if (bridge) await bridge.close();
+    }
+    results.push({
+      suite: "Bonus interaction",
+      caseName: testCase.name,
+      passed,
+      detail,
+      latency_ms: performance.now() - start,
+    });
+  }
+  return results;
+}
+
 async function runAdversarialSuites(
   apiBaseUrl: string,
   mcpUrl: string,
@@ -1170,11 +1269,14 @@ async function main(): Promise<void> {
       );
     }
 
-    const adversarial = await runAdversarialSuites(
+    const adversarial = [
+      ...(await runAdversarialSuites(
       apiBaseUrl,
       mcpUrl,
       ephemeral?.store
-    );
+      )),
+      ...(await runBonusAgentCases(apiBaseUrl, mcpUrl)),
+    ];
     const generatedAt = new Date().toISOString();
     const metrics = aggregateMetrics(intentResults, adversarial);
     const summary = buildMarkdownSummary(

@@ -116,6 +116,49 @@ const PlaceOrderBodySchema = z.object({
   highValueConfirmed: z.boolean().optional().default(false),
 });
 
+const CreateGroupOrderSchema = z.object({
+  restaurantId: z.string().min(1).max(100),
+}).strict();
+
+const AddGroupOrderItemSchema = z.object({
+  memberLabel: z.string().trim().min(1).max(60),
+  dishId: z.string().min(1).max(100),
+  quantity: z.number().int().min(1).max(50).default(1),
+  diet: DietSchema.optional(),
+  allergens: z.array(z.string().min(1).max(50)).max(20).optional(),
+}).strict();
+
+type TimeOfDayBucket =
+  | "breakfast"
+  | "lunch"
+  | "evening_snacks_chai"
+  | "late_night";
+
+function getTimeOfDayBucket(now: Date): TimeOfDayBucket {
+  const hour = Number(
+    new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      hourCycle: "h23",
+    })
+      .formatToParts(now)
+      .find((part) => part.type === "hour")?.value ?? 0
+  );
+  if (hour >= 5 && hour < 11) return "breakfast";
+  if (hour >= 11 && hour < 16) return "lunch";
+  if (hour >= 16 && hour < 21) return "evening_snacks_chai";
+  return "late_night";
+}
+
+function getTimeOfDayLabel(now: Date): string {
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(now);
+}
+
 function sanitizeCatalogText(text: string | null | undefined) {
   const scan = sanitizeUntrustedText(text ?? "");
   return {
@@ -232,12 +275,16 @@ export interface CreateAppOptions {
   store?: CommerceStore;
   simulator?: OrderSimulator;
   healthCheck?: () => Promise<{ connected: boolean; error?: string }>;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
 }
 
 export function createApp(options: CreateAppOptions = {}): express.Express {
   const store = options.store ?? new DrizzleCommerceStore();
   const simulator = options.simulator ?? new OrderSimulator(store);
   const healthCheck = options.healthCheck ?? checkDatabaseHealth;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const now = options.now ?? (() => new Date());
 
   const app = express();
   const configuredOrigins =
@@ -682,6 +729,521 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       next(err);
     }
   });
+
+  app.get("/api/recommendations/context", optionalAuth, async (req, res, next) => {
+    try {
+      const city =
+        typeof req.query.city === "string" && req.query.city.trim()
+          ? req.query.city.trim()
+          : req.user?.city ?? "Bengaluru";
+      const lat =
+        typeof req.query.lat === "string" && req.query.lat.trim()
+          ? Number(req.query.lat)
+          : undefined;
+      const lng =
+        typeof req.query.lng === "string" && req.query.lng.trim()
+          ? Number(req.query.lng)
+          : undefined;
+      if (
+        (lat !== undefined && (!Number.isFinite(lat) || lat < -90 || lat > 90)) ||
+        (lng !== undefined && (!Number.isFinite(lng) || lng < -180 || lng > 180)) ||
+        ((lat === undefined) !== (lng === undefined))
+      ) {
+        res.status(400).json({ error: "Provide valid latitude and longitude together." });
+        return;
+      }
+
+      const coords =
+        lat !== undefined && lng !== undefined
+          ? { lat, lng }
+          : req.user?.city.toLowerCase() === city.toLowerCase() &&
+              req.user.lat !== null &&
+              req.user.lng !== null
+            ? { lat: req.user.lat, lng: req.user.lng }
+            : resolveCityCoords(city);
+      let weather: {
+        available: boolean;
+        temperatureC: number | null;
+        precipitationMm: number | null;
+        condition: string;
+      } = {
+        available: false,
+        temperatureC: null,
+        precipitationMm: null,
+        condition: "Weather unavailable; using time-of-day suggestions",
+      };
+      try {
+        const weatherUrl = new URL(
+          process.env.WEATHER_API_URL ??
+            "https://api.open-meteo.com/v1/forecast"
+        );
+        weatherUrl.searchParams.set("latitude", String(coords.lat));
+        weatherUrl.searchParams.set("longitude", String(coords.lng));
+        weatherUrl.searchParams.set(
+          "current",
+          "temperature_2m,precipitation,weather_code"
+        );
+        const weatherResponse = await fetchImpl(weatherUrl, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (weatherResponse.ok) {
+          const data = (await weatherResponse.json()) as {
+            current?: {
+              temperature_2m?: number;
+              precipitation?: number;
+              weather_code?: number;
+            };
+          };
+          const current = data.current;
+          if (
+            typeof current?.temperature_2m === "number" &&
+            typeof current.weather_code === "number"
+          ) {
+            const code = current.weather_code;
+            weather = {
+              available: true,
+              temperatureC: current.temperature_2m,
+              precipitationMm:
+                typeof current.precipitation === "number"
+                  ? current.precipitation
+                  : 0,
+              condition:
+                code >= 51
+                  ? "rain"
+                  : code >= 45
+                    ? "fog"
+                    : code >= 3
+                      ? "cloudy"
+                      : "clear",
+            };
+          }
+        }
+      } catch {
+        // Weather is an optional signal; deterministic meal-time suggestions remain available.
+      }
+
+      const currentTime = now();
+      const timeBucket = getTimeOfDayBucket(currentTime);
+      const profile = req.user
+        ? { diet: req.user.diet, allergens: req.user.allergens }
+        : { diet: "veg" as const, allergens: [] };
+      const restaurants = (await store.listRestaurants()).filter(
+        (restaurant) =>
+          restaurant.city.toLowerCase() === city.toLowerCase() &&
+          restaurant.isOpen
+      );
+      const dishesByRestaurant = new Map<string, Awaited<ReturnType<CommerceStore["listDishesByRestaurant"]>>>();
+      for (const dish of await store.listAllDishes()) {
+        const list = dishesByRestaurant.get(dish.restaurantId) ?? [];
+        list.push(dish);
+        dishesByRestaurant.set(dish.restaurantId, list);
+      }
+      const ranked: Array<{
+        restaurant: (typeof restaurants)[number];
+        dish: NonNullable<Awaited<ReturnType<CommerceStore["getDishById"]>>>;
+        score: number;
+      }> = [];
+      const preferences: Record<TimeOfDayBucket, RegExp> = {
+        breakfast: /\b(?:idli|dosa|poha|upma|paratha|breakfast|chai|tea)\b/i,
+        lunch: /\b(?:thali|biryani|rice|meal|dal|curry|lunch)\b/i,
+        evening_snacks_chai: /\b(?:chai|tea|snack|chaat|pakora|samosa|sandwich)\b/i,
+        late_night: /\b(?:soup|idli|dosa|noodles|light|late night)\b/i,
+      };
+      for (const restaurant of restaurants) {
+        const dishes = dishesByRestaurant.get(restaurant.id) ?? [];
+        for (const dish of dishes) {
+          if (
+            !dish.available ||
+            checkDishSafety(dish, profile, restaurant).length > 0
+          ) {
+            continue;
+          }
+          const searchable = `${dish.name} ${dish.cuisine} ${dish.description ?? ""}`;
+          let score = preferences[timeBucket].test(searchable) ? 3 : 0;
+          if (weather.condition === "rain" && /\b(?:soup|chai|tea|pakora|vada|hot)\b/i.test(searchable)) {
+            score += 2;
+          }
+          if (
+            weather.temperatureC !== null &&
+            weather.temperatureC >= 32 &&
+            /\b(?:light|salad|curd|raita|lemon|chaas)\b/i.test(searchable)
+          ) {
+            score += 2;
+          }
+          ranked.push({ restaurant, dish, score });
+        }
+      }
+      ranked.sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.dish.rating - a.dish.rating ||
+          a.dish.priceInr - b.dish.priceInr ||
+          a.dish.id.localeCompare(b.dish.id)
+      );
+      const suggestions = ranked.slice(0, 3).map(({ restaurant, dish }) => ({
+        restaurantId: restaurant.id,
+        restaurantName: sanitizeCatalogText(restaurant.name).text ?? restaurant.id,
+        dishId: dish.id,
+        dishName: sanitizeCatalogText(dish.name).text ?? dish.id,
+        priceInr: dish.priceInr,
+        etaMins: computeEtaMins(
+          dish.prepTimeMins,
+          coords.lat,
+          coords.lng,
+          restaurant.lat,
+          restaurant.lng
+        ),
+      }));
+      res.json({
+        city,
+        timeBucket,
+        localTime: getTimeOfDayLabel(currentTime),
+        weather,
+        suggestions,
+        fallback: !weather.available,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/group-orders", requireAuth, async (req, res, next) => {
+    try {
+      const parsed = CreateGroupOrderSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid group order payload",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const restaurant = await store.getRestaurantById(parsed.data.restaurantId);
+      if (!restaurant) {
+        res.status(404).json({ error: "Restaurant not found" });
+        return;
+      }
+      const closed = checkRestaurantOpen(restaurant);
+      if (closed) {
+        res.status(422).json({ error: closed.message, code: closed.code });
+        return;
+      }
+      const group = await store.createGroupOrder({
+        shareCode: randomBytes(8).toString("hex"),
+        hostUserId: req.user!.id,
+        restaurantId: restaurant.id,
+        expiresAt: new Date(now().getTime() + 4 * 60 * 60 * 1000),
+      });
+      const webBaseUrl = (
+        process.env.WEB_BASE_URL ??
+        process.env.NEXT_PUBLIC_WEB_URL ??
+        "http://localhost:3000"
+      ).replace(/\/+$/, "");
+      res.status(201).json({
+        id: group.id,
+        shareCode: group.shareCode,
+        shareUrl: `${webBaseUrl}/group/${group.shareCode}`,
+        restaurantId: restaurant.id,
+        status: group.status,
+        expiresAt: group.expiresAt.toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/group-orders/:code", async (req, res, next) => {
+    try {
+      const group = await store.getGroupOrderByCode(paramString(req.params.code));
+      if (!group) {
+        res.status(404).json({ error: "Group order not found" });
+        return;
+      }
+      if (group.expiresAt.getTime() <= now().getTime()) {
+        res.status(410).json({ error: "Group order link has expired" });
+        return;
+      }
+      const restaurant = await store.getRestaurantById(group.restaurantId);
+      if (!restaurant) {
+        res.status(404).json({ error: "Restaurant not found" });
+        return;
+      }
+      const items = await store.listGroupOrderItems(group.id);
+      const safeItems = await Promise.all(
+        items.map(async (item) => {
+          const dish = await store.getDishById(item.dishId);
+          return {
+            id: item.id,
+            memberLabel: item.memberLabel,
+            dishId: item.dishId,
+            dishName: sanitizeCatalogText(dish?.name).text ?? item.dishId,
+            quantity: item.quantity,
+            unitPriceInr: item.unitPriceInr,
+            guardrailStatus: item.guardrailStatus,
+          };
+        })
+      );
+      res.json({
+        shareCode: group.shareCode,
+        status: group.status,
+        expiresAt: group.expiresAt.toISOString(),
+        restaurant: {
+          id: restaurant.id,
+          name: sanitizeCatalogText(restaurant.name).text ?? restaurant.id,
+          city: restaurant.city,
+          isOpen: restaurant.isOpen,
+        },
+        items: safeItems,
+        subtotalInr: items.reduce(
+          (sum, item) => sum + item.quantity * item.unitPriceInr,
+          0
+        ),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/group-orders/:code/items", optionalAuth, async (req, res, next) => {
+    try {
+      const parsed = AddGroupOrderItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid group order item",
+          details: parsed.error.flatten(),
+        });
+        return;
+      }
+      const group = await store.getGroupOrderByCode(paramString(req.params.code));
+      if (!group) {
+        res.status(404).json({ error: "Group order not found" });
+        return;
+      }
+      if (group.status !== "OPEN" || group.expiresAt.getTime() <= now().getTime()) {
+        res.status(409).json({ error: "Group order is no longer accepting items" });
+        return;
+      }
+      const [restaurant, host] = await Promise.all([
+        store.getRestaurantById(group.restaurantId),
+        store.findUserById(group.hostUserId),
+      ]);
+      if (!restaurant || !host) {
+        res.status(404).json({ error: "Group order details were not found" });
+        return;
+      }
+      const dish = await store.getDishById(parsed.data.dishId);
+      if (!dish || dish.restaurantId !== restaurant.id) {
+        res.status(404).json({ error: "Dish is not available at this restaurant" });
+        return;
+      }
+      const labelScan = sanitizeUntrustedText(parsed.data.memberLabel);
+      if (labelScan.hadInjection) {
+        res.status(400).json({
+          error: "Member name contains unsafe instructions.",
+          code: "PROMPT_INJECTION_DETECTED",
+        });
+        return;
+      }
+      const descriptionScan = sanitizeUntrustedText(
+        `${dish.name} ${dish.sanitizedDescription ?? dish.description ?? ""}`
+      );
+      if (dish.promptInjectionFlagged || descriptionScan.hadInjection) {
+        res.status(422).json({
+          error: "This menu item was blocked by the catalog safety filter.",
+          code: "PROMPT_INJECTION_DETECTED",
+        });
+        return;
+      }
+      const closed = checkRestaurantOpen(restaurant);
+      const memberProfile = req.user
+        ? { diet: req.user.diet, allergens: req.user.allergens }
+        : {
+            diet: parsed.data.diet ?? host.diet,
+            allergens: (parsed.data.allergens ?? host.allergens).map(
+              normalizeAllergen
+            ),
+          };
+      const violations = [
+        ...(closed ? [closed] : []),
+        ...checkDishSafety(
+          dish,
+          { diet: host.diet, allergens: host.allergens },
+          restaurant
+        ),
+        ...checkDishSafety(dish, memberProfile, restaurant),
+      ];
+      if (violations.length > 0) {
+        res.status(422).json({
+          error: [...new Set(violations.map((violation) => violation.message))].join(" "),
+          code: violations[0].code,
+          violations,
+        });
+        return;
+      }
+      const item = await store.createGroupOrderItem({
+        groupOrderId: group.id,
+        memberLabel: labelScan.sanitizedText,
+        memberUserId: req.user?.id ?? null,
+        dishId: dish.id,
+        quantity: parsed.data.quantity,
+        unitPriceInr: dish.priceInr,
+        guardrailStatus: "PASSED",
+      });
+      res.status(201).json({
+        item: {
+          id: item.id,
+          memberLabel: item.memberLabel,
+          dishId: item.dishId,
+          dishName: sanitizeCatalogText(dish.name).text ?? dish.id,
+          quantity: item.quantity,
+          unitPriceInr: item.unitPriceInr,
+          guardrailStatus: item.guardrailStatus,
+        },
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "GROUP_ORDER_NOT_OPEN") {
+        res.status(409).json({ error: "Group order is no longer accepting items" });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  app.post(
+    "/api/group-orders/:code/merge-to-cart",
+    requireAuth,
+    async (req, res, next) => {
+      try {
+        const group = await store.getGroupOrderByCode(paramString(req.params.code));
+        if (!group || group.hostUserId !== req.user!.id) {
+          res.status(404).json({ error: "Group order not found" });
+          return;
+        }
+        if (group.status !== "OPEN" || group.expiresAt.getTime() <= now().getTime()) {
+          res.status(409).json({ error: "Group order cannot be merged in its current state" });
+          return;
+        }
+        const [restaurant, groupItems] = await Promise.all([
+          store.getRestaurantById(group.restaurantId),
+          store.listGroupOrderItems(group.id),
+        ]);
+        if (!restaurant) {
+          res.status(404).json({ error: "Restaurant not found" });
+          return;
+        }
+        if (groupItems.length === 0) {
+          res.status(400).json({ error: "Group order has no items" });
+          return;
+        }
+        const violations = [
+          ...(checkRestaurantOpen(restaurant) ? [checkRestaurantOpen(restaurant)!] : []),
+        ];
+        const merged = new Map<
+          string,
+          { dishId: string; quantity: number; unitPriceInr: number }
+        >();
+        for (const item of groupItems) {
+          if (item.guardrailStatus !== "PASSED") {
+            violations.push({
+              code: "DIET_VIOLATION",
+              message: "A group item did not pass its safety check.",
+            });
+            continue;
+          }
+          const dish = await store.getDishById(item.dishId);
+          if (!dish || dish.restaurantId !== restaurant.id) {
+            violations.push({
+              code: "DISH_UNAVAILABLE",
+              message: `Group item ${item.dishId} is no longer available.`,
+              dishId: item.dishId,
+            });
+            continue;
+          }
+          violations.push(
+            ...checkDishSafety(
+              dish,
+              { diet: req.user!.diet, allergens: req.user!.allergens },
+              restaurant
+            )
+          );
+          const entry = merged.get(dish.id);
+          const quantity = (entry?.quantity ?? 0) + item.quantity;
+          if (quantity > 50) {
+            violations.push({
+              code: "DISH_UNAVAILABLE",
+              message: `${dish.name} exceeds the 50-item quantity limit.`,
+              dishId: dish.id,
+            });
+            continue;
+          }
+          merged.set(dish.id, {
+            dishId: dish.id,
+            quantity,
+            unitPriceInr: dish.priceInr,
+          });
+        }
+        if (violations.length > 0) {
+          res.status(422).json({
+            error: [...new Set(violations.map((violation) => violation.message))].join(" "),
+            code: violations[0].code,
+            violations,
+          });
+          return;
+        }
+        const cart = await store.getCartWithDetails(req.user!.id);
+        if (cart && cart.items.length > 0 && cart.cart.restaurantId !== restaurant.id) {
+          res.status(409).json({
+            error: "Your cart contains another restaurant. Clear it before merging this group.",
+            code: "CART_RESTAURANT_CONFLICT",
+          });
+          return;
+        }
+        for (const item of merged.values()) {
+          const existingQuantity =
+            cart?.items.find((cartItem) => cartItem.dishId === item.dishId)
+              ?.quantity ?? 0;
+          if (existingQuantity + item.quantity > 50) {
+            res.status(400).json({
+              error: "Merged cart item quantity cannot exceed 50.",
+              code: "CART_QUANTITY_LIMIT",
+            });
+            return;
+          }
+        }
+        const mergedIntoCart = await store.mergeGroupOrderToCart({
+          hostUserId: req.user!.id,
+          groupOrderId: group.id,
+          restaurantId: restaurant.id,
+          expectedItemCount: groupItems.length,
+          items: [...merged.values()],
+        });
+        if (!mergedIntoCart) {
+          res.status(409).json({ error: "Group order was changed before it could be merged" });
+          return;
+        }
+        res.json({
+          merged: true,
+          status: "LOCKED",
+          cart: formatCartResponse(await store.getCartWithDetails(req.user!.id)),
+          next: "Preview the cart and explicitly confirm through the normal checkout flow.",
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === "CART_RESTAURANT_CONFLICT") {
+          res.status(409).json({
+            error: "Your cart contains another restaurant.",
+            code: "CART_RESTAURANT_CONFLICT",
+          });
+          return;
+        }
+        if (err instanceof Error && err.message === "GROUP_ORDER_CHANGED") {
+          res.status(409).json({
+            error: "Group order changed while merging. Refresh and try again.",
+          });
+          return;
+        }
+        next(err);
+      }
+    }
+  );
 
   app.get("/api/restaurants/:id/menu", optionalAuth, async (req, res, next) => {
     try {

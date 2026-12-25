@@ -6,18 +6,25 @@
 flowchart LR
   User["User / MCP Client (Cursor, Claude, Inspector)"]
   Web["apps/web (Next.js App Router)"]
-  Chat["/api/chat (McpToolBridge + Genie Agent)"]
+  Chat["/api/chat (McpToolBridge + AgentRunner)"]
+  Agent["LangGraph + Gemini function calling"]
   MCP["apps/mcp (Streamable HTTP /mcp + Bearer Auth)"]
-  API["apps/api (Express Commerce API + SSE Simulator)"]
+  API["apps/api (Express Commerce API + group/recommendation routes)"]
   Shared["packages/shared (Zod + Guardrails + Cart Hash + ETA)"]
   DB[("PostgreSQL (Neon / Supabase via Drizzle)")]
+  Voice["Web Speech API + speechSynthesis"]
+  Weather["Open-Meteo (optional)"]
 
   User -->|"Chat / UI"| Web
-  Web --> Chat
+  Web --> Chat --> Agent
+  Agent -->|"Gemini streamed function calls"| Chat
   Chat -->|"MCP Streamable HTTP + Bearer"| MCP
   User -->|"Direct MCP + Bearer"| MCP
   MCP -->|"Forward Bearer Token"| API
   Web -->|"Auth / Cart / SSE /orders/:id/stream"| API
+  Web --> Voice
+  API -->|"group_orders + group_order_items"| DB
+  API -.->|"weather context; fallback is local"| Weather
   API --> DB
   API -.-> Shared
   MCP -.-> Shared
@@ -59,6 +66,15 @@ Even a completely compromised LLM cannot place an order without a valid, fresh, 
 2. **MCP layer (`apps/mcp/src/tools.ts`)** — authenticates every `/mcp` request from `Authorization: Bearer <token>`, rejects unknown keys like `userId` via `.strict()` Zod schemas, sanitizes all outbound catalog text with `UNTRUSTED_CATALOG_DATA` notice, and re-runs `checkDishSafety()` before calling `add_to_cart`.
 3. **API layer (`apps/api/src/app.ts`)** — enforces per-user ownership on carts/orders/confirmations, hard-blocks closed restaurants and diet/allergen conflicts with HTTP `422`, enforces single-restaurant cart with `409`, and validates `confirmation_id` transactionally.
 4. **Shared pure functions (`packages/shared/src/guardrails.ts`)** — single source of truth for diet checks, allergen synonym matching, high-value threshold, prompt-injection stripping, SHA-256 `computeCartHash`, and Haversine `computeEtaMins`.
+5. **Group-order layer (`apps/api`)** — share codes expire; guest reads expose only restaurant/item data. Item submission checks both host and member diet/allergen profiles, restaurant status, availability, and injection flags. Merge atomically locks the group and adds its items to the host cart; checkout then reuses the existing preview/confirmation transaction.
+6. **Agent/voice layer (`apps/web/src/agent` and `apps/web/src/app/page.tsx`)** — Gemini tool calls execute only through the caller's authenticated MCP bridge. The agent cannot invent a valid confirmation ID, override server checks, or convert a transcript into consent. Voice "yes" messages use the same pending preview state machine as typed messages.
+7. **Context suggestions (`GET /api/recommendations/context`)** — meal-time buckets are computed in `Asia/Kolkata`; Open-Meteo is optional and has a deterministic fallback. Candidate dishes pass the same diet/allergen and open-restaurant checks before they are returned.
+
+## Agent, Hinglish, and Voice
+
+When `GEMINI_API_KEY` is configured, the web app executes Gemini streaming function calls inside the LangGraph runner. Function declarations are strict and route through the authenticated `McpToolBridge`; streamed response deltas and tool traces share the existing SSE chat transport. If the key is absent, the deterministic Genie implementation remains available for local development and evals. Pending previews always use the deterministic confirmation handler, and `apps/api` remains authoritative for confirmation ID ownership, TTL, single-use, cart hash, and the second confirmation above ₹2,000.
+
+`normalizeHinglishFoodTerms()` canonicalizes supported Romanized and Devanagari food phrases before intent routing. This only improves interpretation: the normalized request still passes through the same API guardrail checks. Voice recognition uses `en-IN` or `hi-IN`; unsupported browsers retain the normal text input. Read-aloud is opt-in and sanitizes instruction-like strings before using browser speech synthesis.
 
 ## Failure Post-Mortem & Fix
 

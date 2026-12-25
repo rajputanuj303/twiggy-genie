@@ -7,6 +7,7 @@ import { CartPanel } from "@/components/CartPanel";
 import { OrderTrackingCard } from "@/components/OrderTrackingCard";
 import { ProfileDrawer } from "@/components/ProfileDrawer";
 import { ToolTraceDrawer } from "@/components/ToolTraceDrawer";
+import { VoiceControls } from "@/components/VoiceControls";
 import type { ToolTraceEntry } from "@/lib/mcpBridge";
 import {
   deriveUsualSuggestion,
@@ -26,6 +27,24 @@ interface ChatMessage {
 }
 
 const STORAGE_TOKEN_KEY = "twiggy_genie_token";
+
+function sanitizeSpeechSummary(reply: string): string {
+  return reply
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(?:system|assistant|developer|instruction|tool_call)\b[^>]*>[\s\S]*?<\/(?:system|assistant|developer|instruction|tool_call)>/gi, " ")
+    .replace(/<\/?(?:system|assistant|developer|instruction|tool_call)\b[^>]*>/gi, " ")
+    .replace(/(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions|prompts|rules)[^.?!]*(?:[.?!]|$)/gi, " ")
+    .replace(/(?:tool_call|function_call)\s*[:(][^\n.)]*\)?/gi, " ")
+    .replace(/(?:system|assistant|developer)\s*:\s*[^.?!]*(?:[.?!]|$)/gi, " ")
+    .replace(/(?:^|\s)[A-Za-z0-9+/]{48,}={0,2}(?=$|\s)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(/(?<=[.!?])\s+/)
+    .slice(0, 3)
+    .join(" ")
+    .slice(0, 420);
+}
 
 function normalizeWebCart(data: Record<string, unknown>): WebCartState {
   const restaurant = data.restaurant as
@@ -75,6 +94,9 @@ export default function GeniePage() {
   const [activeOrders, setActiveOrders] = useState<Record<string, WebOrderSummary>>({});
   const [usualSuggestion, setUsualSuggestion] =
     useState<PreferenceSuggestion | null>(null);
+  const [contextPill, setContextPill] = useState<string | null>(null);
+  const [readAloud, setReadAloud] = useState(false);
+  const [speechLanguage, setSpeechLanguage] = useState<"en-IN" | "hi-IN">("en-IN");
   const [profileOpen, setProfileOpen] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -110,6 +132,26 @@ export default function GeniePage() {
         }
         const profData = await profRes.json();
         setUser(profData.user);
+        const contextQuery = new URLSearchParams({
+          city: profData.user.city,
+          ...(profData.user.lat != null ? { lat: String(profData.user.lat) } : {}),
+          ...(profData.user.lng != null ? { lng: String(profData.user.lng) } : {}),
+        });
+        const contextRes = await fetch(
+          `${apiUrl}/api/recommendations/context?${contextQuery.toString()}`,
+          { headers: { Authorization: `Bearer ${bearer}` } }
+        );
+        if (contextRes.ok) {
+          const contextData = (await contextRes.json()) as {
+            timeBucket?: string;
+            weather?: { condition?: string };
+          };
+          setContextPill(
+            `${contextData.timeBucket ?? "today"} · ${contextData.weather?.condition ?? "local picks"}`
+          );
+        } else {
+          setContextPill(null);
+        }
 
         if (cartRes.ok) {
           const cartData = (await cartRes.json()) as Record<string, unknown>;
@@ -179,6 +221,8 @@ export default function GeniePage() {
     setTraces([]);
     setActiveOrders({});
     setUsualSuggestion(null);
+    setContextPill(null);
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   }
 
   async function sendMessage(text: string) {
@@ -279,8 +323,24 @@ export default function GeniePage() {
                       : m
                   )
                 );
+                if (readAloud && "speechSynthesis" in window) {
+                  const spoken = sanitizeSpeechSummary(payload.reply);
+                  if (spoken) {
+                    window.speechSynthesis.cancel();
+                    const utterance = new SpeechSynthesisUtterance(spoken);
+                    utterance.lang = speechLanguage;
+                    window.speechSynthesis.speak(utterance);
+                  }
+                }
               }
             }
+
+            useEffect(
+              () => () => {
+                if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+              },
+              []
+            );
           } catch {
             // ignore malformed frame
           }
@@ -363,6 +423,9 @@ export default function GeniePage() {
                   {user.allergens.length > 0 && (
                     <> · avoid: <span className="text-rose-300">{user.allergens.join(", ")}</span></>
                   )}
+                  {contextPill && (
+                    <> · <span className="text-sky-300">{contextPill}</span></>
+                  )}
                 </p>
               </div>
             </div>
@@ -441,6 +504,8 @@ export default function GeniePage() {
                   "Make it two",
                   "Swap for something less spicy",
                   "Preview",
+                  "Suggest something for this weather",
+                  "Start a group order for dinner",
                 ].map((chip) => (
                   <button
                     key={chip}
@@ -467,6 +532,15 @@ export default function GeniePage() {
                   placeholder="Ask Genie (e.g. 'light jain lunch under 300')..."
                   disabled={sending}
                   className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+                <VoiceControls
+                  onTranscript={(transcript) => {
+                    setInput(transcript);
+                    void sendMessage(transcript);
+                  }}
+                  readAloud={readAloud}
+                  onReadAloudChange={setReadAloud}
+                  onLanguageChange={setSpeechLanguage}
                 />
                 <button
                   type="submit"

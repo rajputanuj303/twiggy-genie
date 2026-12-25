@@ -7,6 +7,9 @@ import type {
   CartWithDetails,
   CommerceStore,
   DishRecord,
+  GroupOrderItemRecord,
+  GroupOrderRecord,
+  GroupOrderStatus,
   OrderConfirmationRecord,
   OrderEventRecord,
   OrderRecord,
@@ -28,6 +31,8 @@ export class InMemoryCommerceStore implements CommerceStore {
   confirmations = new Map<string, OrderConfirmationRecord>();
   orders = new Map<string, OrderRecord>();
   orderEvents = new Map<string, OrderEventRecord[]>();
+  groupOrders = new Map<string, GroupOrderRecord>();
+  groupOrderItems = new Map<string, GroupOrderItemRecord[]>();
 
   constructor(seed?: {
     restaurants?: RestaurantRecord[];
@@ -369,6 +374,7 @@ export class InMemoryCommerceStore implements CommerceStore {
     this.orders.set(order.id, order);
     this.orderEvents.set(order.id, [event]);
     await this.clearCart(input.userId);
+    await this.markMergedGroupOrdersOrdered(input.userId, input.restaurantId);
     return { order, event };
   }
 
@@ -436,5 +442,141 @@ export class InMemoryCommerceStore implements CommerceStore {
     return [...this.orders.values()].filter((o) =>
       ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"].includes(o.status)
     );
+  }
+
+  async createGroupOrder(
+    input: Parameters<CommerceStore["createGroupOrder"]>[0]
+  ): Promise<GroupOrderRecord> {
+    const record: GroupOrderRecord = {
+      id: randomUUID(),
+      shareCode: input.shareCode,
+      hostUserId: input.hostUserId,
+      restaurantId: input.restaurantId,
+      status: "OPEN",
+      expiresAt: input.expiresAt,
+      createdAt: new Date(),
+    };
+    this.groupOrders.set(record.shareCode, record);
+    this.groupOrderItems.set(record.id, []);
+    return record;
+  }
+
+  async getGroupOrderByCode(shareCode: string): Promise<GroupOrderRecord | null> {
+    return this.groupOrders.get(shareCode) ?? null;
+  }
+
+  async listGroupOrderItems(
+    groupOrderId: string
+  ): Promise<GroupOrderItemRecord[]> {
+    return [...(this.groupOrderItems.get(groupOrderId) ?? [])];
+  }
+
+  async createGroupOrderItem(
+    input: Parameters<CommerceStore["createGroupOrderItem"]>[0]
+  ): Promise<GroupOrderItemRecord> {
+    const group = [...this.groupOrders.values()].find(
+      (candidate) => candidate.id === input.groupOrderId
+    );
+    if (
+      !group ||
+      group.status !== "OPEN" ||
+      group.expiresAt.getTime() <= Date.now()
+    ) {
+      throw new Error("GROUP_ORDER_NOT_OPEN");
+    }
+    const item: GroupOrderItemRecord = { id: randomUUID(), ...input };
+    const items = this.groupOrderItems.get(input.groupOrderId);
+    if (!items) throw new Error("GROUP_ORDER_NOT_FOUND");
+    items.push(item);
+    return item;
+  }
+
+  async transitionGroupOrderStatus(
+    id: string,
+    from: GroupOrderStatus,
+    to: GroupOrderStatus
+  ): Promise<boolean> {
+    for (const [code, group] of this.groupOrders) {
+      if (group.id === id && group.status === from) {
+        this.groupOrders.set(code, { ...group, status: to });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async mergeGroupOrderToCart(input: {
+    hostUserId: string;
+    groupOrderId: string;
+    restaurantId: string;
+    expectedItemCount: number;
+    items: Array<{ dishId: string; quantity: number; unitPriceInr: number }>;
+  }): Promise<boolean> {
+    const group = [...this.groupOrders.values()].find(
+      (candidate) => candidate.id === input.groupOrderId
+    );
+    if (
+      !group ||
+      group.hostUserId !== input.hostUserId ||
+      group.restaurantId !== input.restaurantId ||
+      group.status !== "OPEN" ||
+      group.expiresAt.getTime() <= Date.now()
+    ) {
+      return false;
+    }
+    if (
+      (this.groupOrderItems.get(group.id)?.length ?? 0) !==
+      input.expectedItemCount
+    ) {
+      return false;
+    }
+    const existingCart = this.carts.get(input.hostUserId);
+    if (existingCart && existingCart.restaurantId !== input.restaurantId) {
+      throw new Error("CART_RESTAURANT_CONFLICT");
+    }
+
+    const now = new Date();
+    const cart =
+      existingCart ??
+      ({
+        id: randomUUID(),
+        userId: input.hostUserId,
+        restaurantId: input.restaurantId,
+        updatedAt: now,
+      } satisfies CartRecord);
+    const items = [...(this.cartItems.get(cart.id) ?? [])];
+    for (const inputItem of input.items) {
+      const current = items.find((item) => item.dishId === inputItem.dishId);
+      if (current) {
+        current.quantity += inputItem.quantity;
+        current.unitPriceInr = inputItem.unitPriceInr;
+      } else {
+        items.push({
+          id: randomUUID(),
+          cartId: cart.id,
+          ...inputItem,
+        });
+      }
+    }
+    const updatedCart = { ...cart, updatedAt: now };
+    this.carts.set(input.hostUserId, updatedCart);
+    this.cartItems.set(cart.id, items);
+    this.groupOrders.set(group.shareCode, { ...group, status: "LOCKED" });
+    return true;
+  }
+
+  async markMergedGroupOrdersOrdered(
+    hostUserId: string,
+    restaurantId: string
+  ): Promise<void> {
+    for (const [code, group] of this.groupOrders) {
+      if (
+        group.hostUserId === hostUserId &&
+        group.restaurantId === restaurantId &&
+        group.status === "LOCKED"
+      ) {
+        this.groupOrders.set(code, { ...group, status: "ORDERED" });
+      }
+    }
   }
 }

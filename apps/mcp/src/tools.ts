@@ -438,6 +438,48 @@ export const CancelOrderOutputSchema = z
   })
   .strict();
 
+const CreateGroupOrderSchema = z
+  .object({ restaurantId: z.string().min(1) })
+  .strict();
+const CreateGroupOrderOutputSchema = z
+  .object({
+    id: z.string(),
+    shareCode: z.string(),
+    shareUrl: z.string(),
+    restaurantId: z.string(),
+    status: z.enum(["OPEN", "LOCKED", "ORDERED"]),
+    expiresAt: z.string(),
+  })
+  .strict();
+const ContextSuggestionsOutputSchema = z
+  .object({
+    city: z.string(),
+    timeBucket: z.string(),
+    localTime: z.string(),
+    weather: z
+      .object({
+        available: z.boolean(),
+        temperatureC: z.number().nullable(),
+        precipitationMm: z.number().nullable(),
+        condition: z.string(),
+      })
+      .strict(),
+    suggestions: z.array(
+      z
+        .object({
+          restaurantId: z.string(),
+          restaurantName: z.string(),
+          dishId: z.string(),
+          dishName: z.string(),
+          priceInr: z.number(),
+          etaMins: z.number(),
+        })
+        .strict()
+    ),
+    fallback: z.boolean(),
+  })
+  .strict();
+
 export interface BuildMcpServerOptions {
   apiBaseUrl: string;
   auth: AuthenticatedMcpContext;
@@ -936,6 +978,55 @@ export function buildTwiggyMcpServer(
           },
           event: res.event,
         });
+      } catch (err) {
+        return handleApiError(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "create_group_order",
+    {
+      description:
+        "Create a shareable group order for an open restaurant. Friends' items are checked against host and member diet/allergen guardrails, and checkout still requires the normal preview and confirmation flow.",
+      inputSchema: CreateGroupOrderSchema,
+      outputSchema: CreateGroupOrderOutputSchema,
+    },
+    async (rawArgs) => {
+      const parsed = CreateGroupOrderSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        return errorResult("Invalid create_group_order arguments", parsed.error.flatten());
+      }
+      try {
+        return okResult(
+          await api.post("/api/group-orders", {
+            restaurantId: parsed.data.restaurantId,
+          })
+        );
+      } catch (err) {
+        return handleApiError(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_context_suggestions",
+    {
+      description:
+        "Get time-of-day and weather-aware meal suggestions already filtered through the authenticated user's diet and allergen profile.",
+      inputSchema: z.object({}).strict(),
+      outputSchema: ContextSuggestionsOutputSchema,
+    },
+    async () => {
+      try {
+        const profile = auth.profile;
+        return okResult(
+          await api.get("/api/recommendations/context", {
+            city: profile.city,
+            lat: profile.lat ?? undefined,
+            lng: profile.lng ?? undefined,
+          })
+        );
       } catch (err) {
         return handleApiError(err);
       }

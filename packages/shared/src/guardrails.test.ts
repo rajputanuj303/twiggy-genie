@@ -13,6 +13,7 @@ import {
   haversineKm,
   isDishAllowedForDiet,
   normalizeAllergen,
+  normalizeHinglishFoodTerms,
   requiresHighValueAck,
   sanitizePromptInjection,
   sanitizeUntrustedText,
@@ -80,6 +81,8 @@ describe("allergen enforcement & synonyms", () => {
     expect(normalizeAllergen("GROUNDNUT")).toBe("peanut");
     expect(normalizeAllergen("Ground Nut")).toBe("peanut");
     expect(normalizeAllergen("Moongphali")).toBe("peanut");
+    expect(normalizeAllergen("moongfali")).toBe("peanut");
+    expect(normalizeAllergen("सिंगदाना")).toBe("peanut");
     expect(normalizeAllergen("Almond")).toBe("tree_nut");
     expect(normalizeAllergen("Cashews")).toBe("tree_nut");
     expect(normalizeAllergen("Tree Nut")).toBe("tree_nut");
@@ -89,6 +92,15 @@ describe("allergen enforcement & synonyms", () => {
     expect(normalizeAllergen("Wheat")).toBe("gluten");
     expect(normalizeAllergen("Maida")).toBe("gluten");
     expect(normalizeAllergen("Prawns")).toBe("shellfish");
+  });
+
+  it("normalizes Hinglish food, diet, spice, and quantity phrases", () => {
+    expect(normalizeHinglishFoodTerms("moongfali aur singdana")).toBe(
+      "peanut aur peanut"
+    );
+    expect(normalizeHinglishFoodTerms("bina pyaaz lehsun")).toBe("Jain");
+    expect(normalizeHinglishFoodTerms("कम तीखा")).toBe("low spice");
+    expect(normalizeHinglishFoodTerms("दो कर दो")).toBe("make it two");
   });
 
   it("matches tag synonyms and returns structured violations", () => {

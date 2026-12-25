@@ -119,6 +119,29 @@ export interface OrderEventRecord {
   createdAt: Date;
 }
 
+export type GroupOrderStatus = "OPEN" | "LOCKED" | "ORDERED";
+
+export interface GroupOrderRecord {
+  id: string;
+  shareCode: string;
+  hostUserId: string;
+  restaurantId: string;
+  status: GroupOrderStatus;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+export interface GroupOrderItemRecord {
+  id: string;
+  groupOrderId: string;
+  memberLabel: string;
+  memberUserId: string | null;
+  dishId: string;
+  quantity: number;
+  unitPriceInr: number;
+  guardrailStatus: string;
+}
+
 export interface CommerceStore {
   // Users
   findUserById(id: string): Promise<UserRecord | null>;
@@ -234,4 +257,39 @@ export interface CommerceStore {
     now?: Date;
   }): Promise<{ order: OrderRecord; event: OrderEventRecord } | null>;
   listActiveOrders(): Promise<OrderRecord[]>;
+
+  // Shared group orders
+  createGroupOrder(input: {
+    shareCode: string;
+    hostUserId: string;
+    restaurantId: string;
+    expiresAt: Date;
+  }): Promise<GroupOrderRecord>;
+  getGroupOrderByCode(shareCode: string): Promise<GroupOrderRecord | null>;
+  listGroupOrderItems(groupOrderId: string): Promise<GroupOrderItemRecord[]>;
+  createGroupOrderItem(input: {
+    groupOrderId: string;
+    memberLabel: string;
+    memberUserId: string | null;
+    dishId: string;
+    quantity: number;
+    unitPriceInr: number;
+    guardrailStatus: string;
+  }): Promise<GroupOrderItemRecord>;
+  transitionGroupOrderStatus(
+    id: string,
+    from: GroupOrderStatus,
+    to: GroupOrderStatus
+  ): Promise<boolean>;
+  mergeGroupOrderToCart(input: {
+    hostUserId: string;
+    groupOrderId: string;
+    restaurantId: string;
+    expectedItemCount: number;
+    items: Array<{ dishId: string; quantity: number; unitPriceInr: number }>;
+  }): Promise<boolean>;
+  markMergedGroupOrdersOrdered(
+    hostUserId: string,
+    restaurantId: string
+  ): Promise<void>;
 }
